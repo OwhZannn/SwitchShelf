@@ -1,6 +1,6 @@
 {
   "name": "switchshelf",
-  "version": "0.1.3",
+  "version": "0.1.4",
   "description": "SwitchShelf — lightweight native multi-account containers for Muse, Claude, ChatGPT, Gemini, DeepSeek, Instagram, TikTok, X, Threads, Facebook, Google and custom sites (macOS & Windows)",
   "author": "Fallahi Bagaskara",
   "scripts": {

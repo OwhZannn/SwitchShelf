@@ -68,13 +68,13 @@ object UpdateCheck {
     const val APK_MIME = "application/vnd.android.package-archive"
 
     private const val API_URL =
-        "https://api.github.com/repos/fallahibagaskara/switchshelf/releases/latest"
+        "https://api.github.com/repos/fallahibagaskara/SwitchShelf/releases/latest"
     private const val RELEASES_URL =
-        "https://github.com/fallahibagaskara/switchshelf/releases/latest"
+        "https://github.com/fallahibagaskara/SwitchShelf/releases/latest"
     private const val RELEASE_URL_PREFIX =
-        "https://github.com/fallahibagaskara/switchshelf/releases/"
+        "https://github.com/fallahibagaskara/SwitchShelf/releases/"
     private const val APK_URL_PREFIX =
-        "https://github.com/fallahibagaskara/switchshelf/releases/download/"
+        "https://github.com/fallahibagaskara/SwitchShelf/releases/download/"
 
     private const val PREFS = "update_check"
     private const val KEY_LAST_CHECK = "last_check_ms"
@@ -163,7 +163,7 @@ object UpdateCheck {
             val url = asset.optString("browser_download_url", "")
             val lower = name.lowercase(Locale.ROOT)
             if (!lower.endsWith(".apk")) continue
-            if (!url.startsWith(APK_URL_PREFIX)) continue
+            if (!url.startsWith(APK_URL_PREFIX, ignoreCase = true)) continue
             var score = 0
             if (lower.contains("switchshelf")) score += 2
             if (name.contains(version)) score += 1
@@ -187,7 +187,7 @@ object UpdateCheck {
     }
 
     private fun validReleaseUrl(url: String?): String =
-        if (url != null && url.startsWith(RELEASE_URL_PREFIX)) url else RELEASES_URL
+        if (url != null && url.startsWith(RELEASE_URL_PREFIX, ignoreCase = true)) url else RELEASES_URL
 
     /**
      * The cached update to show right now, or null: nothing cached,
@@ -204,7 +204,7 @@ object UpdateCheck {
         }
         if (version == p.getString(KEY_DISMISSED_VERSION, null)) return null
         val apkUrl = p.getString(KEY_CACHED_APK_URL, null)
-            ?.takeIf { it.startsWith(APK_URL_PREFIX) }
+            ?.takeIf { it.startsWith(APK_URL_PREFIX, ignoreCase = true) }
         return UpdateInfo(
             version = version,
             tag = "v$version",

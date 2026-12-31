@@ -123,7 +123,7 @@ const macRelay = read("macos/Sources/RelayService.swift");
 assert(macRelay.includes("Bearer \\(hostToken)") && macRelay.includes("probeRelayWorkerSupportsHeaderAuth"), "macOS RelayService: prefers Bearer header auth with explicit v1 Worker version probe");
 assert(macRelay.includes("seenE2eeReplayKeys") && macRelay.includes("maxRelayBodyBytes"), "macOS RelayService: E2EE replay guard & body cap present");
 const macUpdater = read("macos/Sources/Updater.swift");
-assert(macUpdater.includes("/fallahibagaskara/switchshelf/releases/download/") && macUpdater.includes("--proto-redir"), "macOS Updater: repo path & curl https-only redirect guard present");
+assert(macUpdater.includes("url.path.lowercased().hasPrefix(\"/fallahibagaskara/switchshelf/releases/download/\")") && macUpdater.includes("--proto-redir"), "macOS Updater: repo path & curl https-only redirect guard present");
 
 // 8. Windows Rust security & reliability invariants
 const winLib = read("windows/src-tauri/src/lib.rs");
@@ -138,7 +138,7 @@ assert(winRelay.includes("seen_replay_keys") && winRelay.includes("diag{:08x}"),
 const winProxyRelay = read("windows/src-tauri/src/proxy_relay.rs");
 assert(winProxyRelay.includes("is_http_connect_200") && winProxyRelay.includes("impl Drop for ProxyRelay"), "Windows proxy_relay.rs: strict CONNECT status & Drop cleanup present");
 const winUpdater = read("windows/src-tauri/src/updater.rs");
-assert(winUpdater.includes("/fallahibagaskara/switchshelf/releases/download/") && winUpdater.includes("is_trusted_updater_hop"), "Windows updater.rs: repo path & per-hop redirect allowlist present");
+assert(winUpdater.includes("to_ascii_lowercase().starts_with(\"/fallahibagaskara/switchshelf/releases/download/\")") && winUpdater.includes("is_trusted_updater_hop"), "Windows updater.rs: repo path & per-hop redirect allowlist present");
 const winGroup = read("windows/src-tauri/src/group_engine.rs");
 assert(winGroup.includes("kill_on_drop(true)") && winGroup.includes("parsed.set_host("), "Windows group_engine.rs: CLI kill_on_drop & trailing-dot DNS pin normalization present");
 const winScripts = read("windows/src-tauri/src/muse_scripts.rs");

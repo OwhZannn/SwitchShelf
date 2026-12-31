@@ -9,7 +9,7 @@ use std::process::Command;
 use std::time::Duration;
 
 const GITHUB_RELEASE_API: &str =
-  "https://api.github.com/repos/fallahibagaskara/switchshelf/releases/latest";
+  "https://api.github.com/repos/fallahibagaskara/SwitchShelf/releases/latest";
 
 fn normalize_proxy_entry(raw: &str) -> Option<String> {
   let trimmed = raw.trim().trim_matches('"');
@@ -94,8 +94,8 @@ fn is_trusted_updater_hop(raw: &str) -> bool {
     return false;
   }
   match u.host_str() {
-    Some("api.github.com") => u.path().starts_with("/repos/fallahibagaskara/switchshelf/"),
-    Some("github.com") => u.path().starts_with("/fallahibagaskara/switchshelf/releases/download/"),
+    Some("api.github.com") => u.path().to_ascii_lowercase().starts_with("/repos/fallahibagaskara/switchshelf/"),
+    Some("github.com") => u.path().to_ascii_lowercase().starts_with("/fallahibagaskara/switchshelf/releases/download/"),
     Some("objects.githubusercontent.com" | "release-assets.githubusercontent.com") => true,
     _ => false,
   }
@@ -282,7 +282,7 @@ fn is_trusted_release_url(raw: &str) -> bool {
     return false;
   }
   match u.host_str() {
-    Some("github.com") => u.path().starts_with("/fallahibagaskara/switchshelf/releases/download/"),
+    Some("github.com") => u.path().to_ascii_lowercase().starts_with("/fallahibagaskara/switchshelf/releases/download/"),
     Some("objects.githubusercontent.com" | "release-assets.githubusercontent.com") => true,
     _ => false,
   }

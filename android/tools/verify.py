@@ -391,7 +391,7 @@ for host, want in [("gate.example.com",True),("203.0.113.10",True),("999.1.1.1",
 # ---------- update check (GitHub Releases, once a day, silent) ----------
 update_kt = (ROOT/"app/src/main/java/com/fallahibagaskara/museswitcher/UpdateCheck.kt").read_text()
 check("update: public releases API, no token/cookies, direct connection",
-      "https://api.github.com/repos/fallahibagaskara/switchshelf/releases/latest" in update_kt
+      "https://api.github.com/repos/fallahibagaskara/SwitchShelf/releases/latest" in update_kt
       and '"Authorization"' not in update_kt and '"Cookie"' not in update_kt
       and "openConnection() as HttpURLConnection" in update_kt
       and "ProxyController.getInstance" not in update_kt)
@@ -462,13 +462,13 @@ for cand, cur, want in [
 ]:
     check(f"update is_newer {cand!r} vs {cur!r} -> {want}", is_newer(cand, cur) == want)
 
-APK_PREFIX = "https://github.com/fallahibagaskara/switchshelf/releases/download/"
+APK_PREFIX = "https://github.com/fallahibagaskara/SwitchShelf/releases/download/"
 def pick_apk(assets, version):
     best, best_score = None, -1
     for a in assets or []:
         name, url = a.get("name", ""), a.get("browser_download_url", "")
         lower = name.lower()
-        if not lower.endswith(".apk") or not url.startswith(APK_PREFIX): continue
+        if not lower.endswith(".apk") or not url.lower().startswith(APK_PREFIX.lower()): continue
         score = (2 if "switchshelf" in lower else 0) \
               + (1 if version in name else 0)
         if score > best_score: best, best_score = (name, url), score
