@@ -16,12 +16,21 @@ jobs:
         with:
           node-version: '20'
           cache: npm
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.x'
+          cache-dependency-path: macos/vpn-helper/go.sum
       - name: Validate renderer and shared logic
         run: |
           npm ci
           npm run typecheck
           npm test
           npm run audit:gate
+      - name: Test VPN helper through a real WireGuard tunnel
+        run: |
+          cd macos/vpn-helper
+          go vet ./...
+          go test -count=1 ./...
       - name: Validate portable ZIP fixtures
         run: |
           python3 macos/tests/make_skill_archives.py "$RUNNER_TEMP/skill-fixtures"

@@ -303,7 +303,7 @@ struct AccountBotState: Codable, Equatable {
 struct AccountProxyState: Codable, Equatable {
   var accountId: String
   var state: String
-  /// "account" (own proxy) | "global" (inherited desktop global
+  /// "account" (own proxy) | "vpn" (imported WireGuard) | "global" (inherited desktop global
   /// proxy because the account's own proxy is blank).
   var source: String? = nil
   var label: String
@@ -829,11 +829,17 @@ struct AppSettings: Codable, Equatable {
   /// Local-only — BackupPayload carries no settings, so it is
   /// excluded from every backup/sync/export by construction.
   var globalProxyUrl: String? = nil
+  /// Imported WireGuard VPN (macOS). The file itself is in Keychain; only
+  /// its name and the on/off choice are stored here. On stays on after a
+  /// restart, so accounts are blocked rather than direct until it connects.
+  var vpnEnabled: Bool = false
+  var vpnLabel: String? = nil
 
   enum CodingKeys: String, CodingKey {
     case theme, language, minimizeToTray, globalShortcut, autoApprove, isolateSameProxyKeepAlive
     case sameProxyWarmLimit, pauseBackgroundConnections, desktopNotifications
     case silentSyncIntervalMins, skillsWatchDir, downloadDir, webdav, autoCheckUpdates, relay, globalProxyUrl
+    case vpnEnabled, vpnLabel
   }
 
   init(
@@ -898,6 +904,8 @@ struct AppSettings: Codable, Equatable {
     autoCheckUpdates = try c.decodeIfPresent(Bool.self, forKey: .autoCheckUpdates) ?? true
     relay = try c.decodeIfPresent(RelayConfig.self, forKey: .relay) ?? RelayConfig()
     globalProxyUrl = try c.decodeIfPresent(String.self, forKey: .globalProxyUrl)
+    vpnEnabled = try c.decodeIfPresent(Bool.self, forKey: .vpnEnabled) ?? false
+    vpnLabel = try c.decodeIfPresent(String.self, forKey: .vpnLabel)
   }
 }
 
@@ -1142,6 +1150,7 @@ struct ManagerSnapshot: Codable {
   var downloads: [DownloadItemRecord]
   var relayState: RelayState
   var autoApproveLog: [AutoApproveLogEntry]
+  var vpn: VpnState
 }
 
 func defaultQuickPrompts() -> [QuickPromptRecord] {

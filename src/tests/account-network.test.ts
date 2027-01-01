@@ -55,6 +55,10 @@ test("effectiveProxy: account wins, blank inherits global, neither is direct", (
   });
   assert.deepEqual(effectiveProxy(null, global), { url: global, source: "global" });
   assert.deepEqual(effectiveProxy("  ", global), { url: global, source: "global" });
+  // The VPN outranks the global proxy, never an account's own.
+  assert.equal(effectiveProxy(null, global, true)?.source, "vpn");
+  assert.equal(effectiveProxy("socks5://own.example:1080", global, true)?.source, "account");
+  assert.equal(effectiveProxy(null, null, false), null);
   assert.equal(effectiveProxy(null, null), null);
   assert.equal(effectiveProxy("", " "), null);
   assert.equal(effectiveProxy(undefined, undefined), null);

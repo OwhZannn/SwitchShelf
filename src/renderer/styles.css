@@ -3849,10 +3849,7 @@ code {
 .mac-skill-review-item > summary { cursor:pointer; }
 .mac-skill-review-item pre { white-space: pre-wrap; overflow-wrap:anywhere; font: inherit; max-height: 200px; overflow:auto; margin: 10px 0; }
 .mac-skill-filters { flex-wrap:wrap; gap: 8px; margin-bottom: 12px; }
-.mac-vpn-panel { margin-bottom: 14px; }
-.mac-vpn-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(240px,100%), 1fr)); gap:12px; margin:12px 0; }
-.mac-vpn-grid > div { padding:14px; border:1px solid var(--border); border-radius:10px; background:var(--panel-subtle); }
-.mac-vpn-grid .btn { margin: 4px 0; }
+.mac-vpn-panel { margin-bottom: 14px; display: flex; flex-direction: column; gap: 10px; }
 .mac-vpn-shortcut { color: var(--text-muted); }
 
 /* macOS chrome: separate command row and navigation row. Keep this height
@@ -3906,18 +3903,12 @@ code {
 :root[data-platform="darwin"] .mini-topbar {
   grid-template-columns: minmax(0, 1fr) auto;
 }
-:root[data-platform="darwin"] .mac-vpn-grid > div {
-  display: flex;
-  flex-direction: column;
-  gap: 5px;
-}
-:root[data-platform="darwin"] .mac-vpn-grid .mac-vpn-actions {
+:root[data-platform="darwin"] .mac-vpn-panel .mac-vpn-actions {
   display: flex;
   flex-wrap: wrap;
   gap: 6px;
-  margin-top: auto;
 }
-:root[data-platform="darwin"] .mac-vpn-grid .mac-vpn-actions .btn {
+:root[data-platform="darwin"] .mac-vpn-panel .mac-vpn-actions .btn {
   margin: 0;
   max-width: 100%;
   white-space: normal;
