@@ -30,6 +30,19 @@ struct SkillArchive {
 
   private static func reject(_ reason: String) -> Failure { Failure("Skill package: " + reason) }
 
+  /// Only a locally retained, regular, bounded ZIP with the generated name
+  /// can be exported. Never accept a link to a different file.
+  static func isRetainedPackage(_ url: URL, in folder: URL) -> Bool {
+    guard url.deletingLastPathComponent().standardizedFileURL.path == folder.standardizedFileURL.path,
+          url.pathExtension == "zip",
+          UUID(uuidString: url.deletingPathExtension().lastPathComponent) != nil,
+          let info = try? url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey]),
+          info.isRegularFile == true, info.isSymbolicLink != true,
+          let size = info.fileSize, size > 0, size <= maxArchiveBytes else { return false }
+    return true
+  }
+
+
   static func entries(in data: Data) throws -> [Entry] {
     guard data.count >= 22, data.count <= maxArchiveBytes else { throw reject("invalid ZIP size (maximum 64 MiB)") }
     let b = [UInt8](data)

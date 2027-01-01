@@ -2,7 +2,7 @@ name: macOS redesign fallback (Apple Silicon)
 on:
   push:
     branches: ['develop/macos-redesign']
-    paths: ['.github/workflows/macos-redesign-fallback.yml']
+    paths: ['src/**', 'macos/**', 'scripts/**', '.github/workflows/macos-redesign-fallback.yml']
   workflow_dispatch:
 permissions:
   contents: read

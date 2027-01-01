@@ -4094,8 +4094,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
       else { throw AppError("This skill has no original package") }
       let folder = skillsDir.appendingPathComponent("packages", isDirectory: true).standardizedFileURL
       let url = URL(fileURLWithPath: source).standardizedFileURL
-      guard url.deletingLastPathComponent().path == folder.path, url.pathExtension == "zip",
-            UUID(uuidString: url.deletingPathExtension().lastPathComponent) != nil
+      guard SkillArchive.isRetainedPackage(url, in: folder)
       else { throw AppError("This skill has no retained ZIP package") }
       let data = try Data(contentsOf: url)
       _ = try SkillArchive.entries(in: data)
