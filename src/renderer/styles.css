@@ -3770,3 +3770,89 @@ code {
 .sel-warn-text {
   color: var(--danger);
 }
+
+/* macOS redesign: desktop-adaptive Emerald + Soft Dark. Shared renderer
+   stays unchanged on Windows/Linux. Native sidebar/toolbar geometry retained. */
+:root[data-platform="darwin"] {
+  --chrome-bg: #f4f8f6;
+  --chrome-border: #dbe8e1;
+  --sidebar-bg: #edf4f0;
+  --sidebar-hover: #e1eee7;
+  --panel-bg: #ffffff;
+  --panel-subtle: #f0f6f2;
+  --stage-bg: #f7faf8;
+  --card-bg: #ffffff;
+  --card-hover: #f5faf7;
+  --card-active: #edf8f1;
+  --card-active-border: #4c9e79;
+  --border: #dce8e1;
+  --border-strong: #bfd3c7;
+  --text-main: #1e3329;
+  --text-sub: #405c4d;
+  --text-muted: #536d5d;
+  --primary: #176b50;
+  --primary-hover: #11573f;
+  --primary-grad: linear-gradient(135deg, #176b50, #23805c);
+  --primary-soft: rgba(23,107,80,.10);
+  --primary-soft-border: rgba(23,107,80,.26);
+  --online: #168257;
+  --online-soft: rgba(22,130,87,.12);
+  --seg-track: #e1eee7;
+  --deck-active-shadow: 0 2px 0 -1px #dcefe4, 0 5px 0 -2px rgba(23,107,80,.22), 0 8px 20px rgba(23,107,80,.12);
+}
+:root[data-platform="darwin"][data-theme="dark"] {
+  --chrome-bg: #263135;
+  --chrome-border: #3a4a4e;
+  --sidebar-bg: #2a373a;
+  --sidebar-hover: #35464a;
+  --panel-bg: #303e42;
+  --panel-subtle: #2b393d;
+  --stage-bg: #253034;
+  --card-bg: #303f43;
+  --card-hover: #38494b;
+  --card-active: #36544a;
+  --card-active-border: #75d9aa;
+  --border: #43575a;
+  --border-strong: #526b6b;
+  --text-main: #edf5f1;
+  --text-sub: #c5d5d0;
+  --text-muted: #a6bbb3;
+  --primary: #2b8b65;
+  --primary-hover: #217653;
+  --primary-grad: linear-gradient(135deg, #176b50, #26865f);
+  --primary-soft: rgba(117,217,170,.14);
+  --primary-soft-border: rgba(117,217,170,.34);
+  --online: #83ddb1;
+  --online-soft: rgba(117,217,170,.15);
+  --input-bg: #27363a;
+  --seg-track: #35464a;
+  --deck-active-shadow: 0 2px 0 -1px #29453a, 0 5px 0 -2px #385f4e, 0 8px 20px rgba(0,0,0,.16);
+}
+:root[data-platform="darwin"] .dash-grid {
+  grid-template-columns: repeat(auto-fill, minmax(min(205px, 100%), 1fr));
+  gap: 10px;
+}
+:root[data-platform="darwin"] .dash-card { padding: 13px; gap: 10px; }
+:root[data-platform="darwin"] .dash-card-head .dash-card-name { flex-basis: 100%; }
+:root[data-platform="darwin"] .dash-card-head .badge { max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
+:root[data-platform="darwin"] .dash-head-row { flex-wrap: wrap; gap: 8px; }
+:root[data-platform="darwin"] .mac-quota-caption { display:flex; justify-content:space-between; gap: 8px; color: var(--text-sub); font-size: 12px; }
+:root[data-platform="darwin"] .mac-quota-unknown { background: repeating-linear-gradient(120deg,var(--border),var(--border) 4px,var(--panel-subtle) 4px,var(--panel-subtle) 8px); }
+.mac-package-panel { margin-bottom: 14px; display: flex; flex-direction: column; gap: 12px; }
+.mac-skill-drop {
+  display: flex; flex-direction: column; align-items:center; justify-content:center; gap: 8px;
+  text-align: center; padding: 24px 16px; border: 2px dashed var(--primary-soft-border);
+  background: var(--panel-subtle); border-radius: 14px; transition: background .15s, border-color .15s;
+}
+.mac-skill-drop > svg { width: 32px; height: 32px; color: var(--online); }
+.mac-skill-drop.drag-active { border-color: var(--online); background: var(--online-soft); }
+.mac-package-review { padding: 15px; background: var(--panel-subtle); border: 1px solid var(--border); border-radius: 11px; display:flex; flex-direction: column; gap:12px; }
+.mac-skill-review-item { background: var(--card-bg); padding: 10px; border: 1px solid var(--border); border-radius: 8px; }
+.mac-skill-review-item > summary { cursor:pointer; }
+.mac-skill-review-item pre { white-space: pre-wrap; overflow-wrap:anywhere; font: inherit; max-height: 200px; overflow:auto; margin: 10px 0; }
+.mac-skill-filters { flex-wrap:wrap; gap: 8px; margin-bottom: 12px; }
+.mac-vpn-panel { margin-bottom: 14px; }
+.mac-vpn-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(240px,100%), 1fr)); gap:12px; margin:12px 0; }
+.mac-vpn-grid > div { padding:14px; border:1px solid var(--border); border-radius:10px; background:var(--panel-subtle); }
+.mac-vpn-grid .btn { margin: 4px 0; }
+.mac-vpn-shortcut { color: var(--text-muted); }

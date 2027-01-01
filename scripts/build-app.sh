@@ -47,12 +47,18 @@ swiftc -O \
   "$ROOT_DIR/macos/Sources/NativeHudToast.swift" \
   "$ROOT_DIR/macos/Sources/RelayService.swift" \
   "$ROOT_DIR/macos/Sources/UsageTracker.swift" \
+  "$ROOT_DIR/macos/Sources/SkillArchive.swift" \
   "$ROOT_DIR/macos/Sources/AppController.swift" \
   "$ROOT_DIR/macos/Sources/main.swift" \
   -o "$MACOS_DIR/MuseSwitcher"
 
 echo "[4/4] Assembling ${APP_NAME}.app bundle..."
 cp "$ROOT_DIR/macos/Info.plist" "$CONTENTS/Info.plist"
+if [ "${SWITCHSHELF_DEV:-0}" = "1" ]; then
+  /usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier com.fallahibagaskara.switchshelf.dev" "$CONTENTS/Info.plist"
+  /usr/libexec/PlistBuddy -c "Set :CFBundleDisplayName SwitchShelf Dev" "$CONTENTS/Info.plist"
+  /usr/libexec/PlistBuddy -c "Set :CFBundleName SwitchShelf Dev" "$CONTENTS/Info.plist"
+fi
 cp "$ROOT_DIR/icons/AppIcon.icns" "$RES_DIR/AppIcon.icns"
 cp "$ROOT_DIR/icons/trayTemplate.png" "$RES_DIR/trayTemplate.png"
 cp "$ROOT_DIR/icons/trayTemplate@2x.png" "$RES_DIR/trayTemplate@2x.png"

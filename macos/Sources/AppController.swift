@@ -655,6 +655,15 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
   private let userDataDir: URL
   private let storeUrl: URL
   private let skillsDir: URL
+  private struct PendingSkillPackage {
+    let token: String
+    let filename: String
+    let bytes: Data
+    let skills: [SkillRecord]
+  }
+  private var pendingSkillPackage: PendingSkillPackage?
+  private var packagePreviewInFlight = false
+  private var developmentBuild: Bool { Bundle.main.bundleIdentifier?.hasSuffix(".dev") == true }
   private var store: MuseStoreFile
   private let usageTracker: UsageTracker
 
@@ -719,7 +728,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
 
   override init() {
     let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
-    self.userDataDir = appSupport.appendingPathComponent("MuseSwitcher", isDirectory: true)
+    let dev = Bundle.main.bundleIdentifier?.hasSuffix(".dev") == true
+    self.userDataDir = appSupport.appendingPathComponent(dev ? "MuseSwitcher-Development" : "MuseSwitcher", isDirectory: true)
     self.storeUrl = userDataDir.appendingPathComponent("muse-switcher-store.json")
     self.skillsDir = userDataDir.appendingPathComponent("skills", isDirectory: true)
     try? FileManager.default.createDirectory(at: skillsDir, withIntermediateDirectories: true)
@@ -956,6 +966,11 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
 
   @discardableResult
   func performUpdateCheck(silent: Bool) async -> ManagerSnapshot {
+    if developmentBuild {
+      updateState.message = "Development build: production updates are disabled."
+      if !silent { notice = updateState.message; emitSnapshot() }
+      return makeSnapshot()
+    }
     if updateState.status == "downloading" || updateState.status == "installing" {
       return makeSnapshot()
     }
@@ -982,6 +997,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
   }
 
   func performAutoInstallUpdate() async throws -> ManagerSnapshot {
+    guard !developmentBuild else { throw AppError("Production updates are disabled in the development build") }
     guard updateState.hasUpdate, let dlUrl = updateState.downloadUrl, !dlUrl.isEmpty else {
       throw AppError("No new version is available to install automatically. Check for updates first")
     }
@@ -3964,6 +3980,132 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
       await syncPluginsToAllViews()
       return try toJsonObj(persistAndEmit())
 
+    case "openExternalVpnClient":
+      let provider = args.first as? String ?? ""
+      let identifiers: [String]
+      switch provider {
+      case "proton": identifiers = ["ch.protonvpn.mac", "ch.protonvpn.mac.app"]
+      case "wireguard": identifiers = ["com.wireguard.macos"]
+      default: throw AppError("Unknown VPN provider")
+      }
+      guard let url = identifiers.compactMap({ NSWorkspace.shared.urlForApplication(withBundleIdentifier: $0) }).first
+      else { throw AppError("VPN client not installed. Use the official download or setup guide.") }
+      let configuration = NSWorkspace.OpenConfiguration()
+      configuration.activates = true
+      _ = try await NSWorkspace.shared.openApplication(at: url, configuration: configuration)
+      return ["opened": true, "connectionVerified": false]
+
+    case "previewSkillPackage":
+      guard !packagePreviewInFlight else { throw AppError("A package is already being checked") }
+      packagePreviewInFlight = true
+      pendingSkillPackage = nil
+      defer { packagePreviewInFlight = false }
+      let filename: String
+      let bytes: Data
+      if args.count >= 2, let name = args[0] as? String, let encoded = args[1] as? String {
+        guard encoded.utf8.count <= (SkillArchive.maxArchiveBytes + 2) / 3 * 4,
+              let decoded = Data(base64Encoded: encoded), decoded.count <= SkillArchive.maxArchiveBytes
+        else { throw AppError("Invalid or oversized package; maximum 64 MiB") }
+        filename = String(URL(fileURLWithPath: name).lastPathComponent.prefix(180))
+        bytes = decoded
+      } else {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.allowedContentTypes = [.zip] + ["skill", "plugin"].compactMap { UTType(filenameExtension: $0) }
+        guard panel.runModal() == .OK, let url = panel.url else { return NSNull() }
+        guard let size = try url.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey]).fileSize,
+              size <= SkillArchive.maxArchiveBytes,
+              try url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true
+        else { throw AppError("Select a regular ZIP file no larger than 64 MiB") }
+        filename = String(url.lastPathComponent.prefix(180))
+        bytes = try Data(contentsOf: url)
+        guard bytes.count <= SkillArchive.maxArchiveBytes else { throw AppError("Package exceeds 64 MiB") }
+      }
+      let inspected = try await Task.detached(priority: .userInitiated) { try SkillArchive.inspect(bytes) }.value
+      var records: [SkillRecord] = []
+      var previews: [[String: Any]] = []
+      for item in inspected.skills {
+        if item.markdown.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("---") {
+          let lines = item.markdown.trimmingCharacters(in: .whitespacesAndNewlines).components(separatedBy: .newlines)
+          guard lines.dropFirst().contains(where: { $0.trimmingCharacters(in: .whitespaces) == "---" })
+          else { throw AppError("Malformed SKILL.md front matter") }
+        }
+        let fallback = URL(fileURLWithPath: item.path).deletingLastPathComponent().lastPathComponent
+        var record = try parseSkillMarkdown(item.markdown, fallbackName: fallback.isEmpty ? "Imported skill" : fallback)
+        record.enabled = false
+        records.append(record)
+        previews.append(["name": record.name, "description": record.description, "content": record.content,
+                         "path": item.path, "mayBeTruncated": item.markdown.count > 6000, "scope": record.scope])
+      }
+      let token = UUID().uuidString
+      pendingSkillPackage = PendingSkillPackage(token: token, filename: filename, bytes: bytes, skills: records)
+      return ["token": token, "filename": filename, "fileCount": inspected.entries.filter { !$0.directory }.count,
+              "byteCount": bytes.count, "hasClaudeManifest": inspected.hasClaudeManifest, "skills": previews] as [String: Any]
+
+    case "cancelSkillPackage":
+      if let token = args.first as? String, pendingSkillPackage?.token == token { pendingSkillPackage = nil }
+      return ["cancelled": true]
+
+    case "installSkillPackage":
+      guard let token = args.first as? String, let pending = pendingSkillPackage, token == pending.token
+      else { throw AppError("The review expired; import the package again") }
+      guard store.skills.count + pending.skills.count <= 1000 else { throw AppError("Skill library limit reached") }
+      let folder = skillsDir.appendingPathComponent("packages", isDirectory: true)
+      try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+      let dest = folder.appendingPathComponent(UUID().uuidString + ".zip")
+      try pending.bytes.write(to: dest, options: .atomic)
+      do {
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: dest.path)
+      } catch { try? FileManager.default.removeItem(at: dest); throw error }
+      var used = Set(store.skills.map { $0.slug.lowercased() })
+      var added: [SkillRecord] = []
+      for var skill in pending.skills {
+        let base = skill.slug
+        var suffix = 2
+        while used.contains(skill.slug.lowercased()) {
+          let tail = "-\(suffix)"
+          skill.slug = String(base.prefix(max(1, 32 - tail.count))) + tail
+          suffix += 1
+        }
+        used.insert(skill.slug.lowercased())
+        skill.enabled = false
+        skill.sourcePath = dest.path
+        added.append(skill)
+      }
+      let previousSkills = store.skills
+      store.skills.insert(contentsOf: added, at: 0)
+      do { try StorePersistence.saveAtomicChecked(store, to: storeUrl) }
+      catch {
+        store.skills = previousSkills
+        try? FileManager.default.removeItem(at: dest)
+        throw AppError("Could not save the skill library; package installation rolled back")
+      }
+      pendingSkillPackage = nil
+      notice = "Imported \(added.count) skill(s) disabled. Original ZIP retained; scripts and assets are not executed."
+      await syncPluginsToAllViews()
+      let savedSnapshot = makeSnapshot()
+      emitSnapshot(savedSnapshot)
+      return try toJsonObj(savedSnapshot)
+
+    case "exportSkillPackage":
+      guard let id = args.first as? String, let source = store.skills.first(where: { $0.id == id })?.sourcePath
+      else { throw AppError("This skill has no original package") }
+      let folder = skillsDir.appendingPathComponent("packages", isDirectory: true).standardizedFileURL
+      let url = URL(fileURLWithPath: source).standardizedFileURL
+      guard url.deletingLastPathComponent().path == folder.path, url.pathExtension == "zip",
+            UUID(uuidString: url.deletingPathExtension().lastPathComponent) != nil
+      else { throw AppError("This skill has no retained ZIP package") }
+      let data = try Data(contentsOf: url)
+      _ = try SkillArchive.entries(in: data)
+      let panel = NSSavePanel()
+      panel.nameFieldStringValue = "switchshelf-skill-package.zip"
+      panel.allowedContentTypes = [.zip]
+      guard panel.runModal() == .OK, let target = panel.url else { return ["savedPath": NSNull()] }
+      try data.write(to: target, options: .atomic)
+      return ["savedPath": target.path]
+
     case "importSkillMarkdownFiles":
       let panel = NSOpenPanel()
       panel.allowsMultipleSelection = true
@@ -4018,7 +4160,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
 
     case "attachSkillToGroup":
       guard let sid = args.first as? String, args.count > 1, let gid = args[1] as? String,
-            let sk = store.skills.first(where: { $0.id == sid }),
+            let sk = store.skills.first(where: { $0.id == sid && $0.enabled }),
             let idx = store.groupChats.firstIndex(where: { $0.id == gid }) else { throw AppError("Skill or group chat not found") }
       if let sIdx = store.groupChats[idx].sharedSkills.firstIndex(where: { $0.name == sk.name }) {
         store.groupChats[idx].sharedSkills[sIdx].content = sk.content

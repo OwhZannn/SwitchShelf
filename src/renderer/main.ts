@@ -72,7 +72,7 @@ import type {
   SharedCapabilityItem,
   SkillScope,
 } from "../shared/types";
-import type { MuseDesktopApi } from "./bridge";
+import type { MuseDesktopApi, SkillPackagePreview } from "./bridge";
 import { createNativeMuseApi } from "./bridge";
 import {
   buildAuditCapabilitiesPrompt,
@@ -1488,6 +1488,8 @@ function renderTopBar(): string {
         ${privacyPin ? `<button class="top-icon-btn" id="btn-lock-now" data-no-drag="1" title="${t("settingsPinLockNow", languagePref)}">${ICO.lock}</button>` : ""}
         <button class="top-icon-btn ${snapshot.relayState?.running ? "has-online-dot" : ""}" id="btn-open-relay-modal" data-no-drag="1" title="${snapshot.relayState?.running ? bi("手机互联运行中 · 点击查看扫码配对", "Phone Link running · Click to view QR pairing") : bi("手机互联（Muse Relay）· 手机扫码连接多个 Muse 账号", "Phone Link (Muse Relay) · Scan with your phone to connect multiple Muse accounts")}">${ICO.phone}</button>
         <button class="top-icon-btn ${sec === "sync" ? "active" : ""}" data-nav="sync" data-no-drag="1" title="${bi("加密备份与 WebDAV 同步", "Encrypted backup & WebDAV sync")}">${ICO.sync}</button>
+        ${isMacRedesign() && snapshot.accounts.length > 0 ? `<button class="top-icon-btn" id="mac-quick-switch-toolbar" data-no-drag="1" title="Quick account switcher (⌘K)">${ICO.search}</button>` : ""}
+        ${isMacRedesign() ? `<button class="top-icon-btn mac-vpn-shortcut" id="mac-vpn-shortcut" data-no-drag="1" title="External VPN — not verified">${ICO.shield}</button>` : ""}
         <button class="top-icon-btn ${sec === "settings" ? "active" : ""}" data-nav="settings" data-no-drag="1" title="${bi("偏好设置与检查更新", "Preferences & check for updates")}">${ICO.settings}</button>
         <button class="top-icon-btn top-lang-btn" id="btn-toggle-lang" data-no-drag="1" data-no-i18n="1" title="${resolveLang(languagePref) === "en-US" ? "Ganti ke Bahasa Indonesia" : "Switch to English"}">${resolveLang(languagePref) === "en-US" ? "ID" : "EN"}</button>
         <button class="top-icon-btn" id="btn-toggle-theme" data-no-drag="1" title="${bi("切换深浅色主题", "Switch light/dark theme")}">${isDark ? ICO.sun : ICO.moon}</button>
@@ -1869,6 +1871,80 @@ function renderSelectBar(scope: "sidebar" | "dashboard"): string {
   `;
 }
 
+function isMacRedesign(): boolean {
+  return snapshot?.platform === "darwin";
+}
+
+let packagePreview: SkillPackagePreview | null = null;
+let packageBusy = false;
+let skillStatusFilter: "all" | "enabled" | "disabled" = "all";
+
+function packageImportPanel(): string {
+  const review = packagePreview;
+  return `<section class="panel-card mac-package-panel" data-no-i18n="1">
+    <div class="panel-card-head"><div><div class="panel-card-title">${selText("Import skill package", "Impor paket skill")}</div>
+    <div class="panel-card-desc">${selText("Keep the complete archive locally. Review and install instructions only.", "Simpan arsip lengkap secara lokal. Tinjau dan instal instruksinya saja.")}</div></div>
+    <span class="badge muted">ZIP · .skill · .plugin</span></div>
+    <div class="mac-skill-drop" id="mac-skill-drop" role="group" aria-label="Skill package import">
+      ${ICO.upload}<strong>${selText("Drop a ZIP package here", "Tarik dan lepas paket ZIP ke sini")}</strong>
+      <span class="hint-text">${selText("Maximum 64 MiB · contains SKILL.md", "Maksimal 64 MiB · berisi SKILL.md")}</span>
+      <button class="btn primary" id="mac-skill-browse" ${packageBusy ? "disabled" : ""}>${packageBusy ? selText("Checking…", "Memeriksa…") : selText("Choose package", "Pilih paket")}</button>
+    </div>
+    ${review ? `<div class="mac-package-review">
+      <div class="panel-card-head"><div><strong>${esc(review.filename)}</strong><div class="hint-text">${(review.byteCount / 1048576).toFixed(1)} MiB · ${review.fileCount} files · ${review.skills.length} skills</div></div><span class="badge warn">${selText("Review required", "Perlu ditinjau")}</span></div>
+      ${review.hasClaudeManifest ? `<div class="hint-text">${selText("Claude plugin manifest detected. Plugin commands, MCP, hooks, and scripts will not be installed or executed.", "Manifest plugin Claude terdeteksi. Perintah plugin, MCP, hook, dan script tidak akan diinstal atau dijalankan.")}</div>` : ""}
+      ${review.skills.map(sk => `<details class="mac-skill-review-item" open><summary><strong>${esc(sk.name)}</strong> · ${esc(sk.scope)}</summary><div class="hint-text">${esc(sk.path)}</div><p>${esc(sk.description)}</p><pre class="skill-preview">${esc(sk.content)}</pre>${sk.mayBeTruncated ? `<div class="hint-text">${selText("Instructions may exceed the current 6,000-character runtime limit. Full original ZIP will be retained.", "Instruksi mungkin melebihi batas runtime 6.000 karakter. ZIP asli lengkap tetap disimpan.")}</div>` : ""}</details>`).join("")}
+      <div class="hint-text">${selText("Imported skills start disabled. References and assets stay in the archive; scripts do not run and nothing is uploaded or sent automatically.", "Skill yang diimpor awalnya nonaktif. Referensi dan aset tetap di arsip; script tidak jalan dan tidak ada yang diunggah atau dikirim otomatis.")}</div>
+      <div class="field-row"><button class="btn primary" id="mac-skill-install" ${packageBusy ? "disabled" : ""}>${selText("Install disabled", "Instal nonaktif")}</button><button class="btn" id="mac-skill-cancel" ${packageBusy ? "disabled" : ""}>${selText("Cancel", "Batal")}</button></div>
+    </div>` : ""}
+  </section>`;
+}
+
+async function previewMacPackage(file?: File): Promise<void> {
+  if (!isMacRedesign() || packageBusy || appLocked) return;
+  packageBusy = true;
+  const previous = packagePreview;
+  packagePreview = null;
+  render();
+  try {
+    if (previous) await api.cancelSkillPackage(previous.token);
+    if (file) {
+      if (!/\.(zip|skill|plugin)$/i.test(file.name) || !file.size || file.size > 64 * 1024 * 1024)
+        throw new Error("Select a ZIP, .skill, or .plugin archive no larger than 64 MiB");
+      const encoded = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onerror = () => reject(new Error("Cannot read this package"));
+        reader.onload = () => {
+          const value = typeof reader.result === "string" ? reader.result : "";
+          const comma = value.indexOf(",");
+          comma < 0 ? reject(new Error("Invalid file data")) : resolve(value.slice(comma + 1));
+        };
+        reader.readAsDataURL(file);
+      });
+      if (appLocked) return;
+      packagePreview = await api.previewSkillPackage(file.name, encoded);
+    } else {
+      packagePreview = await api.previewSkillPackage();
+    }
+    if (appLocked && packagePreview) {
+      await api.cancelSkillPackage(packagePreview.token);
+      packagePreview = null;
+    }
+  } catch (err) { showToast(err instanceof Error ? err.message : String(err), true); }
+  finally { packageBusy = false; render(); }
+}
+
+function externalVpnPanel(): string {
+  return `<div class="panel-card mac-vpn-panel" id="external-vpn-settings" data-no-i18n="1">
+    <div class="panel-card-head"><div><div class="panel-card-title">${ICO.shield} ${selText("Network · External VPN", "Jaringan · VPN eksternal")}</div>
+    <div class="panel-card-desc">${selText("Use the official client. Connection is managed outside SwitchShelf.", "Gunakan klien resmi. Koneksi dikelola di luar SwitchShelf.")}</div></div>
+    <span class="badge warn">${selText("Not verified", "Belum diverifikasi")}</span></div>
+    <div class="mac-vpn-grid"><div><strong>Proton VPN</strong><p class="hint-text">${selText("Recommended: use its own kill switch and connection controls.", "Rekomendasi: gunakan kill switch dan kontrol koneksi di aplikasi resminya.")}</p><button class="btn primary" data-mac-vpn="proton">Open Proton VPN</button> <button class="btn" data-open-url="https://protonvpn.com/download-macos">Download</button></div>
+    <div><strong>WireGuard</strong><p class="hint-text">${selText("Import a Proton .conf into the official WireGuard app and activate your tunnel.", "Impor .conf Proton ke aplikasi WireGuard resmi dan aktifkan tunnel.")}</p><button class="btn primary" data-mac-vpn="wireguard">Open WireGuard</button> <button class="btn" data-open-url="https://protonvpn.com/support/wireguard-manual-macos">Setup guide</button></div></div>
+    <div class="hint-text">${selText("May route the whole Mac depending on the client's settings. SwitchShelf does not control or verify the tunnel, enforce a kill switch, or store VPN private keys. Account proxies remain separate; verify the actual route before sensitive use.", "Dapat merutekan seluruh Mac sesuai pengaturan klien. SwitchShelf tidak mengontrol atau memverifikasi tunnel, menjalankan kill switch, atau menyimpan private key VPN. Proxy akun tetap terpisah; verifikasi rute sebelum penggunaan sensitif.")}</div>
+  </div>`;
+}
+
 function renderSidebar(): string {
   if (!snapshot || !sectionHasSidebar(snapshot.activeSection)) return "";
 
@@ -2109,6 +2185,11 @@ function renderDashboardStage(): string {
         quotaHtml = `<div class="dash-row"><span class="dash-muted">Quota · </span>Syncing quota…</div>`;
       }
 
+      if (isMacRedesign() && svc.isMuse) {
+        quotaHtml = `<div class="mac-quota-caption"><span>${selText("Total token remaining", "Total token tersisa")}</span><strong>—</strong></div>
+          <div class="dash-quota-bar mac-quota-unknown" role="img" aria-label="Total token unavailable"></div>
+          <div class="hint-text">${selText("Total unavailable · see usage", "Total belum tersedia · lihat Usage")}</div>`;
+      }
       const lastSynced = acc.lastSyncedAtMs
         ? new Date(acc.lastSyncedAtMs).toLocaleString()
         : "Never synced";
@@ -2138,8 +2219,8 @@ function renderDashboardStage(): string {
   return `
     <main class="stage">
       <div class="stage-body">
-        <div class="centered-canvas" style="max-width:1020px">
-          <div class="dash-head dash-head-row"><h2>Dashboard</h2>${!accountSelectMode ? renderSelectBar("dashboard") : ""}</div>
+        <div class="centered-canvas" style="max-width:${isMacRedesign() ? "1500" : "1020"}px">
+          <div class="dash-head dash-head-row"><h2>Dashboard</h2>${isMacRedesign() ? `<button class="btn sm" id="mac-quick-switch" title="⌘ K">${ICO.search} ${selText("Switch account", "Ganti akun")} <kbd>⌘K</kbd></button>` : ""}${!accountSelectMode ? renderSelectBar("dashboard") : ""}</div>
           ${accountSelectMode ? renderSelectBar("dashboard") : ""}
           <p class="dash-sub">${isFiltered ? `${visible.length} of ${snapshot.accounts.length} accounts · ` : `${snapshot.accounts.length} account${snapshot.accounts.length === 1 ? "" : "s"} · `}${snapshot.warmAccountIds.length} prewarmed · ${accountSelectMode ? `<span data-no-i18n="1">${selText("click a card to select or deselect it", "klik kartu untuk memilih atau membatalkan")}</span>` : "click a card's button to open it"}</p>
           ${visible.length === 0 ? `<div class="hint-text" style="padding:24px 8px;text-align:center">No matching accounts found.</div>` : `<div class="dash-grid">${cards}</div>`}
@@ -2797,11 +2878,11 @@ function renderSkillsPluginsStage(): string {
     const q = skillSearch.trim().toLowerCase();
     const filtered = snapshot.skills.filter(
       (s) =>
-        !q ||
+        (!isMacRedesign() || skillStatusFilter === "all" || s.enabled === (skillStatusFilter === "enabled")) && (!q ||
         s.name.toLowerCase().includes(q) ||
         s.slug.toLowerCase().includes(q) ||
         s.description.toLowerCase().includes(q) ||
-        s.category.toLowerCase().includes(q)
+        s.category.toLowerCase().includes(q))
     );
 
     const presetChips = BUILTIN_SKILL_PRESETS.map((p, idx) => {
@@ -2831,13 +2912,14 @@ function renderSkillsPluginsStage(): string {
             </div>
             <div class="skill-preview">${esc(sk.content)}</div>
             <div class="card-actions">
-              <button class="btn xs primary" data-inject-skill="${esc(sk.id)}" title="Insert into the current Muse chat box">${ICO.send} Send to Muse</button>
+              <button class="btn xs primary" data-inject-skill="${esc(sk.id)}" ${!sk.enabled ? "disabled" : ""} title="Insert into the current Muse chat box">${ICO.send} Send to Muse</button>
               ${
                 snapshot!.groupChats.length > 0
-                  ? `<button class="btn xs" data-attach-skill-group="${esc(sk.id)}">${ICO.plus} Add to group chat</button>`
+                  ? `<button class="btn xs" data-attach-skill-group="${esc(sk.id)}" ${!sk.enabled ? "disabled" : ""}>${ICO.plus} Add to group chat</button>`
                   : ""
               }
               <div class="spacer"></div>
+              ${isMacRedesign() && sk.sourcePath?.includes("/skills/packages/") ? `<button class="btn xs" data-export-package="${esc(sk.id)}" title="Export original package">ZIP</button>` : ""}
               <button class="icon-op" data-export-skill="${esc(sk.id)}" title="Export SKILL.md">${ICO.download}</button>
               <button class="icon-op" data-edit-skill="${esc(sk.id)}" title="Edit">${ICO.edit}</button>
               <button class="icon-op danger" data-delete-skill="${esc(sk.id)}" title="Delete">${ICO.trash}</button>
@@ -2860,6 +2942,10 @@ function renderSkillsPluginsStage(): string {
           }
         </div>
         <div class="stage-body">
+          ${isMacRedesign() ? `${packageImportPanel()}<div class="field-row mac-skill-filters" data-no-i18n="1">
+          <span class="hint-text">${snapshot.skills.filter(s => s.enabled).length} ${selText("enabled", "aktif")} · ${snapshot.skills.filter(s => !s.enabled).length} ${selText("disabled", "nonaktif")}</span>
+          ${(["all", "enabled", "disabled"] as const).map(v => `<button class="btn sm ${skillStatusFilter === v ? "primary" : ""}" data-skill-status="${v}">${v === "all" ? selText("All","Semua") : v==="enabled" ? selText("Enabled","Aktif") : selText("Disabled","Nonaktif")}</button>`).join("")}
+          </div>` : ""}
           <div class="panel-card" style="margin-bottom:14px;padding:12px 14px">
             <div class="field-row" style="flex-wrap:wrap">
               <span style="font-weight:600;font-size:12.5px">Built-in presets:</span>
@@ -3206,8 +3292,7 @@ function renderSettingsStage(): string {
             </div>
           </div>
           ${noticeHtml}
-
-
+          ${isMacRedesign() ? externalVpnPanel() : ""}
           <div class="panel-card">
             <div class="panel-card-title">${bi("健康检查", "Health check")}</div>
             <div class="panel-card-desc">${bi("每个账号的登录、额度新鲜度、代理出口与自动批准模式，一眼看清哪里卡住。", "Login, quota freshness, proxy exit and auto-approve mode per account — see at a glance what is stuck.")} ${isWinPlatform() ? "WebView2" : "WKWebView"} · SwitchShelf v${esc(snapshot.appVersion)}${upd?.hasUpdate && upd.latestVersion ? ` · ${bi("有新版本", "Update available")} v${esc(upd.latestVersion)}` : upd?.status === "up_to_date" ? ` · ${bi("已是最新", "Up to date")}` : ""}</div>
@@ -6690,6 +6775,53 @@ function bindEvents(): void {
     }
   });
 
+  for (const id of ["mac-quick-switch", "mac-quick-switch-toolbar"]) {
+    document.getElementById(id)?.addEventListener("click", () => void openModal({ kind: "command_palette", query: "" }));
+  }
+  document.getElementById("mac-vpn-shortcut")?.addEventListener("click", () => {
+    void runAction(() => api.setSection("settings"));
+  });
+  document.querySelectorAll<HTMLElement>("[data-mac-vpn]").forEach(el => el.onclick = () => {
+    const provider = el.dataset.macVpn;
+    if (provider !== "proton" && provider !== "wireguard") return;
+    void runAction(() => api.openExternalVpnClient(provider), selText("Client opened — confirm connection in the VPN app", "Klien dibuka — konfirmasi koneksi di aplikasi VPN"));
+  });
+  document.getElementById("mac-skill-browse")?.addEventListener("click", () => void previewMacPackage());
+  const drop = document.getElementById("mac-skill-drop");
+  if (drop) {
+    drop.ondragover = e => { e.preventDefault(); if (!packageBusy) drop.classList.add("drag-active"); };
+    drop.ondragleave = () => drop.classList.remove("drag-active");
+    drop.ondrop = e => {
+      e.preventDefault(); e.stopPropagation(); drop.classList.remove("drag-active");
+      const files = e.dataTransfer?.files;
+      if (!files || files.length !== 1) { showToast("Drop exactly one package", true); return; }
+      void previewMacPackage(files[0]);
+    };
+  }
+  document.getElementById("mac-skill-cancel")?.addEventListener("click", async () => {
+    if (!packagePreview || packageBusy) return;
+    const token = packagePreview.token;
+    packagePreview = null;
+    await runAction(() => api.cancelSkillPackage(token));
+    render();
+  });
+  document.getElementById("mac-skill-install")?.addEventListener("click", async () => {
+    if (!packagePreview || packageBusy || appLocked) return;
+    const token = packagePreview.token;
+    packageBusy = true; render();
+    try {
+      const result = await runAction(() => api.installSkillPackage(token), selText("Installed disabled — enable after review", "Terinstal nonaktif — aktifkan setelah ditinjau"));
+      if (result) packagePreview = null;
+    } finally { packageBusy = false; render(); }
+  });
+  document.querySelectorAll<HTMLElement>("[data-skill-status]").forEach(el => el.onclick = () => {
+    const next = el.dataset.skillStatus;
+    if (next === "all" || next === "enabled" || next === "disabled") { skillStatusFilter = next; render(); }
+  });
+  document.querySelectorAll<HTMLElement>("[data-export-package]").forEach(el => el.onclick = () => {
+    void runAction(() => api.exportSkillPackage(el.dataset.exportPackage!));
+  });
+
   document.getElementById("btn-new-skill")?.addEventListener("click", () => void openNewSkillModal());
   document.getElementById("btn-import-skill-md")?.addEventListener("click", () => {
     void runAction(() => api.importSkillMarkdownFiles());
@@ -6722,7 +6854,7 @@ function bindEvents(): void {
   document.querySelectorAll<HTMLElement>("[data-inject-skill]").forEach((el) => {
     el.onclick = () => {
       const sk = snapshot?.skills.find((s) => s.id === el.dataset.injectSkill);
-      if (!sk) return;
+      if (!sk || !sk.enabled) return;
       void runAction(async () => {
         await api.setSection("accounts");
         const res = await api.injectTextToActiveMuse(sk.content, false);
