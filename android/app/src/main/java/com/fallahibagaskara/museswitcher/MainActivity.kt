@@ -3,6 +3,7 @@ package com.fallahibagaskara.museswitcher
 import android.animation.ValueAnimator
 import android.app.Activity
 import android.app.AlertDialog
+import android.app.Dialog
 import android.app.DownloadManager
 import android.content.BroadcastReceiver
 import android.content.ClipData
@@ -57,11 +58,14 @@ import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.text.SimpleDateFormat
@@ -82,6 +86,14 @@ class MainActivity : Activity() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private lateinit var ui: Ui
     private lateinit var store: AppStore
+    private lateinit var skillRegistry: SkillRegistry
+    private lateinit var vpn: VpnController
+    private var accountVpnLabel: TextView? = null
+    private var skillQuery = ""
+    private var skillFilter = "all"
+    private var pendingSkillExport: String? = null
+    private val accountSkillDrafts = mutableMapOf<String, String>()
+    private val groupDrafts = mutableMapOf<String, String>()
     private lateinit var webViews: WebViewManager
     private lateinit var engine: GroupEngine
 
@@ -94,6 +106,8 @@ class MainActivity : Activity() {
         object Dashboard : Screen()
         object Monitor : Screen()
         object Settings : Screen()
+        object Skills : Screen()
+        object Vpn : Screen()
         data class AccountDetail(val id: String) : Screen()
         object AddAccount : Screen()
         object Manage : Screen()
@@ -107,6 +121,9 @@ class MainActivity : Activity() {
     }
 
     private var screen: Screen = Screen.Dashboard
+    private var accountOpenJob: Job? = null
+    private var accountReadyId: String? = null
+    private var navigationGeneration = 0L
     private var manageSelected = mutableSetOf<String>()
     /** Dashboard (Akun) select mode: checkboxes + bottom Export/Delete
      *  bar, iOS parity. Kept in fields so a dashboard rebuild (filter
@@ -140,6 +157,22 @@ class MainActivity : Activity() {
     private var proxyReturn: Screen = Screen.Manage
     /** Akun chip filter: false = Semua, true = Aktif (logged in). */
     private var accountFilterActiveOnly: Boolean = false
+    private var accountFilterMuseOnly = false
+    private var dashboardShowAll = false
+    private fun filteredAccounts(): List<MuseAccount> = store.accounts.filter {
+        (!accountFilterActiveOnly || it.cookies.isNotEmpty()) &&
+            (!accountFilterMuseOnly || it.isMuse)
+    }
+
+    private fun accountMatches(acc: MuseAccount, query: String): Boolean =
+        (acc.name + " " + (acc.email ?: "") + " " + acc.serviceLabel + " " + acc.homeHost)
+            .lowercase(Locale.ROOT).contains(query.trim().lowercase(Locale.ROOT))
+
+    private fun accountGridColumns(): Int = when {
+        resources.configuration.fontScale >= 1.5f || resources.configuration.screenWidthDp < 320 -> 1
+        resources.configuration.fontScale >= 1.25f || resources.configuration.screenWidthDp < 350 -> 2
+        else -> 3
+    }
     /** Where the proxy tutorial returns to (proxy form or add-account). */
     private var proxyTutorialReturn: Screen = Screen.Manage
     private var webFileCallback: ValueCallback<Array<Uri>>? = null
@@ -200,12 +233,18 @@ class MainActivity : Activity() {
         private const val REQ_EXPORT_FILE = 42
         private const val REQ_WEB_FILE = 43
         private const val REQ_GROUP_PHOTO = 44
+        private const val REQ_SKILL_IMPORT = 45
+        private const val REQ_SKILL_EXPORT = 46
+        private const val REQ_VPN_IMPORT = 47
+        private const val REQ_VPN_PERMISSION = 48
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         ui = Ui(this)
         store = AppStore(this)
+        skillRegistry = SkillRegistry(this)
+        vpn = VpnController.get(this)
 
         if (!WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)) {
             setContentView(blockingScreen())
@@ -227,6 +266,9 @@ class MainActivity : Activity() {
         }
 
         webViews = WebViewManager(this, store, Scripts(this), scope)
+        webViews.networkPermission = { account ->
+            vpn.networkAllowed && (!vpn.requested || webViews.effectiveProxy(account).let { !it.isActive && !it.invalidGlobal })
+        }
         webViews.quota = QuotaService(store, scope) { refreshSoft() }
         engine = GroupEngine(store, webViews, scope) { refreshSoft() }
         engine.onMountChanged = { syncWebLayer() }
@@ -307,8 +349,32 @@ class MainActivity : Activity() {
             }
         }
         mainReady = true
+        // Persist the opted-in gate before the dashboard can mount any
+        // watcher pages, even if Android has revoked VPN permission.
+        if (vpn.experimentalEnabled && vpn.selected != null && vpn.autoConnect) vpn.requireTunnel()
         show(Screen.Dashboard)
-        maybeCheckForUpdate()
+        if (!vpn.requested && !vpn.autoConnect) maybeCheckForUpdate()
+        scope.launch {
+            vpn.phase.collect {
+                if (!mainReady) return@collect
+                val current = screen
+                if (vpn.requested && !vpn.networkAllowed) {
+                    accountOpenJob?.cancel()
+                    accountReadyId = null
+                    aaWatchedIds = emptyList()
+                    if (engine.isRunning) engine.cancel()
+                    webViews.close()
+                    syncWebLayer()
+                }
+                accountVpnLabel?.text = vpnStatusText()
+                when (current) {
+                    Screen.Dashboard, Screen.Vpn, Screen.Settings -> show(current)
+                    is Screen.Account -> if (accountReadyId != current.id) show(current)
+                    else -> {}
+                }
+            }
+        }
+        if (vpn.autoConnect) requestVpnConnect(auto = true)
         // Foreground auto-approve watcher tick: keep hidden pages for
         // ON accounts mounted behind the UI (dashboard included, no
         // need to open each chat), scan them natively every 5s, and
@@ -322,7 +388,7 @@ class MainActivity : Activity() {
                 val onScreenId = (screen as? Screen.Account)?.id
                 for (id in webViews.liveIds()) {
                     val acc = store.account(id)
-                    if (acc?.isMuse == true && acc.autoApprove) {
+                    if (acc?.isMuse == true && acc.autoApprove && webViews.proxyRouteReady(id)) {
                         webViews.scanAutoApprove(id, hidden = id != onScreenId)
                     }
                     webViews.drainAutoApproveLog(id)
@@ -342,7 +408,7 @@ class MainActivity : Activity() {
         handleUpdateResume()
         // Cheap when not due: UpdateCheck returns without network
         // traffic unless a day has passed since the last attempt.
-        maybeCheckForUpdate()
+        if (!vpn.requested && !vpn.autoConnect) maybeCheckForUpdate()
     }
 
     override fun onPause() {
@@ -391,7 +457,15 @@ class MainActivity : Activity() {
         updateReceiver = null
         updateReceiverRegistered = false
         scope.cancel()
+        if (::webViews.isInitialized) webViews.shutdown()
         super.onDestroy()
+    }
+
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (::webViews.isInitialized && level >= android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) {
+            webViews.trimStandby()
+        }
     }
 
     @Deprecated("Deprecated in Java")
@@ -406,6 +480,7 @@ class MainActivity : Activity() {
                 show(Screen.Dashboard)
             } else super.onBackPressed()
             Screen.Monitor, Screen.Groups, Screen.Settings -> show(Screen.Dashboard)
+            Screen.Skills, Screen.Vpn -> show(Screen.Settings)
             is Screen.AccountDetail -> show(Screen.Dashboard)
             Screen.Manage -> show(manageReturn)
             is Screen.Account -> {
@@ -494,6 +569,20 @@ class MainActivity : Activity() {
                 s = Screen.Dashboard
             }
         }
+        val previous = screen as? Screen.Account
+        accountOpenJob?.cancel()
+        accountOpenJob = null
+        navigationGeneration++
+        if (previous != null && previous.id != (s as? Screen.Account)?.id &&
+            accountReadyId != previous.id) {
+            // Pending new views must not resume an abandoned navigation.
+            webViews.discard(previous.id)
+        }
+        accountReadyId = null
+        accountVpnLabel = null
+        (screen as? Screen.Thread)?.let { thread ->
+            threadComposer?.text?.toString()?.let { groupDrafts[thread.groupId] = it }
+        }
         screen = s
         threadMessages = null; threadScroll = null; threadComposer = null
         threadChips = null; threadActions = null
@@ -503,6 +592,8 @@ class MainActivity : Activity() {
             Screen.Dashboard -> dashboardScreen()
             Screen.Monitor -> monitorScreen()
             Screen.Settings -> settingsScreen()
+            Screen.Skills -> skillManagerScreen()
+            Screen.Vpn -> vpnScreen()
             is Screen.AccountDetail -> accountDetailScreen(s.id)
             Screen.AddAccount -> addAccountScreen()
             Screen.Manage -> manageScreen()
@@ -553,6 +644,9 @@ class MainActivity : Activity() {
      */
     private fun refreshAutoApproveWatch() {
         if (!::webViews.isInitialized || !::engine.isInitialized) return
+        if (vpn.requested && !vpn.networkAllowed) {
+            aaWatchedIds = emptyList(); syncWebLayer(); return
+        }
         val aa = store.accounts.filter { it.isMuse && it.autoApprove }
         if (aa.isEmpty()) {
             if (aaWatchedIds.isNotEmpty()) { aaWatchedIds = emptyList(); syncWebLayer() }
@@ -561,6 +655,11 @@ class MainActivity : Activity() {
         if (engine.isRunning) return
         val onScreenId = (screen as? Screen.Account)?.id
         val onScreen = onScreenId?.let { store.account(it) }
+        if (onScreen != null && (accountReadyId != onScreen.id || !webViews.proxyRouteReady(onScreen.id))) {
+            aaWatchedIds = emptyList()
+            syncWebLayer()
+            return
+        }
         val batch: List<MuseAccount> = if (onScreen != null) {
             val key = webViews.effectiveProxyKey(onScreen)
             aa.filter { webViews.effectiveProxyKey(it) == key }.take(4)
@@ -595,9 +694,9 @@ class MainActivity : Activity() {
         } else {
             val first = batch.firstOrNull() ?: return
             scope.launch {
-                if (webViews.prepareProxyFor(first)) {
-                    // Still the wanted batch and still no account open?
-                    if (aaWatchedIds == batchIds && screen !is Screen.Account) {
+                val wanted = { aaWatchedIds == batchIds && screen !is Screen.Account && !engine.isRunning }
+                if (webViews.prepareProxyFor(first, wanted)) {
+                    if (wanted()) {
                         batch.forEach { webViews.webView(it) }
                         syncWebLayer()
                     }
@@ -626,7 +725,7 @@ class MainActivity : Activity() {
         // attached behind the UI; the account on screen owns its
         // WebView in the UI layer instead.
         val onScreen = (screen as? Screen.Account)?.let { webViews.existing(it.id) }
-        val watched = aaWatchedIds.mapNotNull { webViews.existing(it) }
+        val watched = aaWatchedIds.filter { webViews.proxyRouteReady(it) }.mapNotNull { webViews.existing(it) }
         val wanted = (engine.mountedWebViews + watched)
             .distinct().filter { it !== onScreen }
         val current = (0 until webLayer.childCount).map { webLayer.getChildAt(it) }
@@ -875,7 +974,8 @@ class MainActivity : Activity() {
         col.addView(ui.spacer(12))
         col.addView(ui.mutedLabel(
             "\u25f7 " + (if (webViews.quota.isRefreshing(acc.id)) "Refreshing\u2026 \u00b7 " else "") +
-                "Checked " + ui.relativeTime(snap.checkedAt), 12f
+                (if (snap.isStale()) L10n.tr("Quota stale") + " · " else "") +
+                    L10n.tr("Checked " + ui.relativeTime(snap.checkedAt)), 12f
         ))
         return col
     }
@@ -1053,97 +1153,31 @@ class MainActivity : Activity() {
         return col
     }
 
-    /** Compact two quota lines for the grid card, iOS
-     *  gridQuotaLines: left-aligned, plan label + coloured
-     *  "% left" over a 5dp bar, then Additional tokens with
-     *  coloured "% left \u00b7 amount" over its own bar. Still two
-     *  lines, never combined, never centre-aligned text. */
+    /** Compact grid: one weighted total, never invented from percentages. */
     private fun gridQuotaLines(acc: MuseAccount): View {
-        if (!acc.isMuse) {
-            val col = ui.column()
-            col.addView(ui.label(acc.homeHost, 12f, ui.text,
-                semibold = true, translate = false).apply {
-                maxLines = 1
-                ellipsize = android.text.TextUtils.TruncateAt.END
-            })
-            col.addView(ui.spacer(3))
-            col.addView(ui.mutedLabel(
-                "Quota and group chats are Muse-only.", 11f))
-            return col
-        }
-        val snap = store.quota[acc.id]
         val col = ui.column()
-        if (snap == null) {
-            col.addView(ui.mutedLabel("Open to check quota", 12f))
+        if (!acc.isMuse) {
+            col.addView(ui.mutedLabel(acc.serviceLabel, 11f, translate = false))
             return col
         }
-        // Plan line.
-        val planRow = ui.row()
-        planRow.addView(ui.label(snap.planLabel, 12f, ui.text, semibold = true,
-            translate = false).apply {
-            maxLines = 1
-            ellipsize = android.text.TextUtils.TruncateAt.END
-        }, ui.lp(0, weight = 1f))
-        val planRem = snap.planRemainingPercent
-        if (planRem != null) {
-            planRow.addView(ui.label("$planRem% left", 12f,
-                ui.quotaColor(planRem), true), ui.lp(ui.wrap, start = 4))
-        } else if (snap.planValue.isNotEmpty()) {
-            planRow.addView(ui.label(snap.planValue, 12f, ui.text,
-                semibold = true, translate = false).apply {
-                maxLines = 1
-                ellipsize = android.text.TextUtils.TruncateAt.END
-            }, ui.lp(ui.wrap, start = 4))
-        }
-        col.addView(planRow)
-        if (planRem != null) {
-            col.addView(ui.spacer(3))
-            col.addView(ui.quotaBar(planRem, heightDp = 5))
-        }
-        snap.planSubtext?.takeIf { it.isNotBlank() }?.let { sub ->
-            col.addView(ui.spacer(3))
-            col.addView(ui.mutedLabel(sub, 11f, translate = false).apply {
-                maxLines = 1
-                ellipsize = android.text.TextUtils.TruncateAt.END
+        val snapshot = store.quota[acc.id]
+        val total = snapshot?.totalRemainingPercent
+        col.addView(ui.label(if (total == null) "—" else "$total%", 16f,
+            if (total == null) ui.muted else ui.quotaColor(total), true, translate = false))
+        col.addView(ui.spacer(4))
+        if (total != null) {
+            col.addView(ui.quotaBar(total, heightDp = 6))
+        } else {
+            col.addView(View(this).apply {
+                background = ui.rounded(ui.track, 4)
+                contentDescription = L10n.tr("Total quota unavailable")
+                layoutParams = LinearLayout.LayoutParams(ui.match, ui.dp(6))
             })
         }
-        col.addView(ui.spacer(8))
-        // Additional tokens line.
-        col.addView(ui.label(snap.extraLabel ?: "Additional tokens", 12f,
-            ui.text, semibold = true,
-            translate = snap.extraLabel == null).apply {
-            maxLines = 1
-            ellipsize = android.text.TextUtils.TruncateAt.END
-        })
-        val extraRem = snap.extraRemainingPercent
-        val extraValue = snap.extraValue?.takeIf { it.isNotBlank() }
-        when {
-            extraRem != null -> {
-                col.addView(ui.spacer(3))
-                col.addView(ui.label(
-                    if (extraValue != null) "$extraRem% left \u00b7 $extraValue"
-                    else "$extraRem% left",
-                    12f, ui.quotaColor(extraRem), true,
-                    translate = true).apply {
-                    maxLines = 1
-                    ellipsize = android.text.TextUtils.TruncateAt.END
-                })
-                col.addView(ui.spacer(3))
-                col.addView(ui.quotaBar(extraRem, heightDp = 5))
-            }
-            extraValue != null -> {
-                col.addView(ui.spacer(3))
-                col.addView(ui.label(extraValue, 12f, ui.text,
-                    semibold = true, translate = false).apply {
-                    maxLines = 1
-                    ellipsize = android.text.TextUtils.TruncateAt.END
-                })
-            }
-            else -> {
-                col.addView(ui.spacer(3))
-                col.addView(ui.mutedLabel("\u2014", 12f, translate = false))
-            }
-        }
+        col.addView(ui.spacer(4))
+        col.addView(ui.mutedLabel(
+            if (total == null) "Total unavailable" else if (snapshot?.isStale() == true) "Quota stale" else "Total quota",
+            10f))
         return col
     }
 
@@ -1191,8 +1225,8 @@ class MainActivity : Activity() {
         }
         onlineRow.addView(onlineDot)
         onlineRow.addView(ui.mutedLabel(
-            if (loggedIn == 1) "Online \u00b7 1 account"
-            else "Online \u00b7 $loggedIn accounts", 15f).apply {
+            if (L10n.isIndonesian) "$loggedIn sesi tersimpan"
+            else "$loggedIn saved sessions", 15f).apply {
             maxLines = 1
             ellipsize = android.text.TextUtils.TruncateAt.END
         }, ui.lp(ui.wrap, start = 5))
@@ -1206,6 +1240,8 @@ class MainActivity : Activity() {
         if (refreshing) { refreshBtn.isEnabled = false; refreshBtn.alpha = 0.6f }
         head.addView(refreshBtn)
         col.addView(head)
+        col.addView(ui.spacer(12))
+        col.addView(quickVpnCard())
         col.addView(ui.spacer(16))
 
         if (store.accounts.isEmpty()) {
@@ -1249,9 +1285,7 @@ class MainActivity : Activity() {
         var selectCountLabel: TextView? = null
         var selectExportBtn: Button? = null
         var selectDeleteBtn: Button? = null
-        fun visibleAccountIds(): List<String> = store.accounts.filter {
-            !accountFilterActiveOnly || it.cookies.isNotEmpty()
-        }.map { it.id }
+        fun visibleAccountIds(): List<String> = filteredAccounts().filter { accountMatches(it, accountSearchQuery) }.map { it.id }
         fun refreshSelectUi() {
             // Drop ids that no longer exist (deleted elsewhere).
             dashboardSelected.retainAll(store.accounts.map { it.id }.toSet())
@@ -1298,36 +1332,46 @@ class MainActivity : Activity() {
         // Chips: All / Active (no counts, iOS) + Select / Manage
         // on the right (Done while selecting).
         val chipRow = ui.row()
-        chipRow.addView(ui.chip("All", !accountFilterActiveOnly) {
-            if (accountFilterActiveOnly) {
-                accountFilterActiveOnly = false; show(Screen.Dashboard)
-            }
-        }, ui.lp(ui.wrap, end = 8))
+        fun chooseFilter(active: Boolean, muse: Boolean) {
+            accountFilterActiveOnly = active
+            accountFilterMuseOnly = muse
+            dashboardShowAll = false
+            show(Screen.Dashboard)
+        }
+        chipRow.addView(ui.chip("All", !accountFilterActiveOnly && !accountFilterMuseOnly) {
+            chooseFilter(false, false)
+        }, ui.lp(ui.wrap, end = 6))
         chipRow.addView(ui.chip("Active", accountFilterActiveOnly) {
-            if (!accountFilterActiveOnly) {
-                accountFilterActiveOnly = true; show(Screen.Dashboard)
-            }
+            chooseFilter(true, false)
+        }, ui.lp(ui.wrap, end = 6))
+        chipRow.addView(ui.chip("Muse", accountFilterMuseOnly) {
+            chooseFilter(false, true)
         }, ui.lp(ui.wrap))
-        chipRow.addView(ui.spacer(0), ui.lp(0, 0, weight = 1f))
+        col.addView(HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            addView(chipRow)
+        })
+        val selectionRow = ui.row()
+        selectionRow.addView(ui.spacer(0), ui.lp(0, 0, weight = 1f))
         if (dashboardSelectMode) {
-            chipRow.addView(ui.textButton("Done") {
+            selectionRow.addView(ui.textButton("Done") {
                 dashboardSelectMode = false
                 dashboardSelected.clear()
                 show(Screen.Dashboard)
             })
         } else {
-            chipRow.addView(ui.textButton("Select") {
+            selectionRow.addView(ui.textButton("Select") {
                 dashboardSelectMode = true
                 dashboardSelected.clear()
                 show(Screen.Dashboard)
             })
-            chipRow.addView(ui.textButton("Manage") {
+            selectionRow.addView(ui.textButton("Manage") {
                 manageReturn = Screen.Dashboard
                 manageSelected.clear()
                 show(Screen.Manage)
             }, ui.lp(ui.wrap, start = 12))
         }
-        col.addView(chipRow)
+        col.addView(selectionRow)
         if (dashboardSelectMode) {
             // Select toolbar: count, Select all / Deselect all.
             // Select all covers the accounts the All/Active filter
@@ -1358,7 +1402,7 @@ class MainActivity : Activity() {
             col.addView(ui.spacer(16))
             val updateRow = ui.row()
             val updateChip = ui.label(
-                "⬇ Update v${info.version} available", 15f, Color.WHITE,
+                "⬇ Update v${info.version} available", 15f, ui.onAccent,
                 semibold = true)
             updateChip.background = ui.rounded(ui.green, 100)
             updateChip.setPadding(ui.dp(14), ui.dp(9), ui.dp(14), ui.dp(9))
@@ -1372,9 +1416,7 @@ class MainActivity : Activity() {
         }
         col.addView(ui.spacer(16))
 
-        val visible = store.accounts.filter {
-            !accountFilterActiveOnly || it.cookies.isNotEmpty()
-        }
+        val visible = filteredAccounts()
         dashboardWidthDp = resources.configuration.screenWidthDp
 
         // Vertical card deck like the reference: ONE front card with
@@ -1390,10 +1432,13 @@ class MainActivity : Activity() {
         var deckAccounts = visible
         var deckIndex = 0
         var deckAnimating = false
-        val gridCardViews = mutableListOf<Pair<View, String>>()
-        // Grid rows + their spacers, toggled with the no-match
-        // state so an empty search leaves no titled empty grid.
-        val gridRowViews = mutableListOf<Pair<View, View>>()
+        val gridCardViews = mutableListOf<Pair<View, MuseAccount>>()
+        val gridContainer = ui.column()
+        val columns = accountGridColumns()
+        val showAllButton = ui.button(if (dashboardShowAll) "Show first cards" else "View all") {
+            dashboardShowAll = !dashboardShowAll
+            show(Screen.Dashboard)
+        }
         val dotsRow = ui.row()
         val indicator = ui.label("1/${visible.size}", 12f, ui.muted, true, translate = false)
         var deckOffset = 0f
@@ -1831,20 +1876,34 @@ class MainActivity : Activity() {
         val allCardsTitle = ui.title("All cards", 20f)
         val allCardsCount = ui.countPill("${visible.size}")
         fun applyAccountSearch() {
-            val query = accountSearchQuery.trim().lowercase()
-            deckAccounts = visible.filter { acc ->
-                query.isEmpty() ||
-                    (acc.name + " " + (acc.email ?: "") + " " +
-                        acc.serviceLabel + " " + acc.homeHost)
-                        .lowercase().contains(query)
-            }
+            val query = accountSearchQuery.trim()
+            deckAccounts = visible.filter { accountMatches(it, query) }
             deckIndex = 0
             showDeck()
             val shown = deckAccounts.size
-            for ((card, haystack) in gridCardViews) {
-                val match = query.isEmpty() || haystack.contains(query)
-                card.visibility = if (match) View.VISIBLE else View.GONE
+            // Repack matches; hiding individual cells leaves gaps and
+            // makes a sole match stretch to the width of the screen.
+            for ((card, _) in gridCardViews) (card.parent as? ViewGroup)?.removeView(card)
+            gridContainer.removeAllViews()
+            val matches = gridCardViews.filter { (_, account) -> accountMatches(account, query) }
+            val displayed = if (dashboardShowAll || dashboardSelectMode) matches else matches.take(9)
+            for (chunk in displayed.chunked(columns)) {
+                val row = ui.row().apply { gravity = Gravity.TOP }
+                for ((card, _) in chunk) {
+                    row.addView(card, LinearLayout.LayoutParams(0, ui.wrap, 1f).apply {
+                        marginStart = ui.dp(3); marginEnd = ui.dp(3)
+                    })
+                }
+                repeat(columns - chunk.size) {
+                    row.addView(ui.spacer(0), LinearLayout.LayoutParams(0, 0, 1f).apply {
+                        marginStart = ui.dp(3); marginEnd = ui.dp(3)
+                    })
+                }
+                gridContainer.addView(row)
+                gridContainer.addView(ui.spacer(8))
             }
+            showAllButton.visibility = if (!dashboardSelectMode && shown > 9) View.VISIBLE else View.GONE
+            refreshSelectUi()
             allCardsCount.text = if (shown == n) "$n" else L10n.tr("$shown of $n")
             if (shown == 0 && query.isNotEmpty()) {
                 noSearchLabel.text = L10n.tr(
@@ -1863,20 +1922,7 @@ class MainActivity : Activity() {
             indRow.visibility = chrome
             gridHeadRef?.visibility = chrome
             gridHeadSpacerRef?.visibility = chrome
-            for ((row, spacer) in gridRowViews) {
-                // A row whose two cells are both filtered out
-                // collapses with its spacer, partial or empty.
-                // Count real cells only: the odd-count pad
-                // spacer in the last row is always VISIBLE.
-                val anyVisible = row is android.view.ViewGroup &&
-                    gridCardViews.any { (cell, _) ->
-                        cell.parent === row &&
-                            cell.visibility == View.VISIBLE
-                    }
-                val rowChrome = if (anyVisible) View.VISIBLE else View.GONE
-                row.visibility = rowChrome
-                spacer.visibility = rowChrome
-            }
+            gridContainer.visibility = chrome
         }
         // iOS searchBar: card surface radius 20, padding 12x10,
         // magnifier, placeholder, clear circle only with text.
@@ -1933,8 +1979,7 @@ class MainActivity : Activity() {
         col.addView(noSearchResults)
         col.addView(noSearchSpacer)
 
-        // All cards grid: two columns like iOS, tap opens,
-        // long-press = detail.
+        // Compact, responsive three-column grid. Tap opens details.
         val gridHead = ui.row()
         gridHead.addView(allCardsTitle)
         gridHead.addView(allCardsCount, ui.lp(ui.wrap, start = 8))
@@ -1943,86 +1988,43 @@ class MainActivity : Activity() {
         val gridHeadSpacer = ui.spacer(12)
         col.addView(gridHeadSpacer)
         gridHeadSpacerRef = gridHeadSpacer
-        var gridRow: LinearLayout? = null
-        visible.forEachIndexed { index, acc ->
-            if (index % 2 == 0) {
-                gridRow = ui.row()
-                gridRow!!.gravity = Gravity.TOP
-                col.addView(gridRow)
-                val rowSpacer = ui.spacer(12)
-                col.addView(rowSpacer)
-                gridRowViews.add(Pair(gridRow!!, rowSpacer))
-            }
+        for (acc in visible) {
             val cellInner = ui.column()
+            cellInner.gravity = Gravity.START
             val headRow = ui.row()
-            headRow.addView(ui.avatarWithStatus(
-                acc.name, acc.colorHex, 36, acc.cookies.isNotEmpty()))
-            val names = ui.column()
-            names.addView(ui.label(acc.name, 15f, ui.text, semibold = true,
-                translate = false).apply {
-                maxLines = 1
-                ellipsize = android.text.TextUtils.TruncateAt.END
-            })
-            names.addView(ui.mutedLabel(
-                acc.email ?: if (acc.cookies.isNotEmpty()) "Logged in"
-                else "Not logged in",
-                11f, translate = acc.email == null).apply {
-                maxLines = 1
-                ellipsize = android.text.TextUtils.TruncateAt.END
-            }, ui.lp(ui.match, top = 1))
-            headRow.addView(names, ui.lp(0, weight = 1f, start = 8))
+            headRow.addView(ui.avatarWithStatus(acc.name, acc.colorHex, 28, acc.cookies.isNotEmpty()))
             if (dashboardSelectMode) {
                 val box = ui.check("", acc.id in dashboardSelected)
                 box.contentDescription = L10n.tr("Select ${acc.name}")
-                box.setOnClickListener {
-                    setDashboardSelected(acc.id, box.isChecked)
-                }
+                box.setOnClickListener { setDashboardSelected(acc.id, box.isChecked) }
                 registerSelectCheckbox(acc.id, box)
                 headRow.addView(box, ui.lp(ui.wrap, start = 4))
             }
-            if (webViews.quota.isRefreshing(acc.id)) {
-                headRow.addView(ui.label("\u2026", 15f, ui.muted, true,
-                    translate = false), ui.lp(ui.wrap, start = 4))
-            }
             cellInner.addView(headRow)
-            cellInner.addView(ui.spacer(10))
-            cellInner.addView(accountBadges(acc))
-            cellInner.addView(ui.spacer(10))
+            cellInner.addView(ui.spacer(5))
+            cellInner.addView(ui.label(acc.name, 13f, ui.text, semibold = true,
+                translate = false).apply {
+                maxLines = 2
+                ellipsize = android.text.TextUtils.TruncateAt.END
+            })
+            cellInner.addView(ui.mutedLabel(
+                if (acc.cookies.isNotEmpty()) "Saved session" else "Not logged in", 10f))
+            cellInner.addView(ui.spacer(7))
             cellInner.addView(gridQuotaLines(acc))
-            val cell = LinearLayout(this).apply {
-                orientation = LinearLayout.VERTICAL
-                background = ui.rounded(ui.card, 20, ui.line)
-                setPadding(ui.dp(14), ui.dp(14), ui.dp(14), ui.dp(14))
-                elevation = ui.dp(1).toFloat()
-                addView(cellInner)
+            val cell = ui.cardView(cellInner).apply {
+                setPadding(ui.dp(9), ui.dp(9), ui.dp(9), ui.dp(9))
+                minimumHeight = ui.dp(132)
                 isClickable = true
                 setOnClickListener {
                     if (dashboardSelectMode) toggleDashboardSelected(acc.id)
-                    else show(Screen.Account(acc.id))
+                    else show(Screen.AccountDetail(acc.id))
                 }
                 setOnLongClickListener { show(Screen.AccountDetail(acc.id)); true }
-                contentDescription = acc.name
             }
-            // Height must be WRAP_CONTENT, never MATCH_PARENT: in a
-            // wrap-height horizontal LinearLayout, Android defers
-            // MATCH_PARENT-height children and sizes them to the
-            // tallest non-MATCH_PARENT sibling, so grid cells
-            // measured 0 tall and "All cards" rendered as empty
-            // space (emulator screenshot 2026-12-17).
-            cell.layoutParams = LinearLayout.LayoutParams(0,
-                ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
-                if (index % 2 == 0) marginEnd = ui.dp(12)
-            }
-            gridRow!!.addView(cell)
-            gridCardViews.add(Pair(cell,
-                (acc.name + " " + (acc.email ?: "") + " " +
-                    acc.serviceLabel + " " + acc.homeHost).lowercase()))
-            if (index == visible.size - 1 && index % 2 == 0) {
-                // Pad the last row so the cell keeps its half width.
-                gridRow!!.addView(ui.spacer(0),
-                    LinearLayout.LayoutParams(0, 0, 1f))
-            }
+            gridCardViews.add(cell to acc)
         }
+        col.addView(gridContainer)
+        col.addView(showAllButton)
         applyAccountSearch()
         refreshIndicator()
 
@@ -2413,6 +2415,14 @@ class MainActivity : Activity() {
         col.addView(ui.spacer(16))
         col.addView(appearanceCard())
         col.addView(ui.spacer(16))
+        col.addView(ui.label("AI & Skills", 17f, ui.text, semibold = true))
+        col.addView(ui.spacer(8))
+        val skillsCard = ui.column(
+            ui.title("Skill Manager", 17f),
+            ui.mutedLabel("Manage local instructions, scopes and active skills.", 13f))
+        col.addView(ui.cardView(skillsCard) { show(Screen.Skills) })
+        col.addView(ui.spacer(16))
+
 
         col.addView(ui.label("Updates", 17f, ui.text, semibold = true))
         col.addView(ui.spacer(8))
@@ -2420,6 +2430,12 @@ class MainActivity : Activity() {
         col.addView(ui.spacer(16))
         col.addView(healthCard())
         col.addView(ui.spacer(16))
+        col.addView(ui.label("Network & security", 17f, ui.text, semibold = true))
+        col.addView(ui.spacer(8))
+        col.addView(ui.cardView(ui.column(
+            ui.title("Proton VPN", 17f),
+            ui.mutedLabel(vpnStatusText(), 12f, translate = false))) { show(Screen.Vpn) })
+        col.addView(ui.spacer(12))
         col.addView(globalProxyCard())
         col.addView(ui.spacer(16))
 
@@ -2505,6 +2521,9 @@ class MainActivity : Activity() {
      * backups/exports (GlobalProxyStore).
      */
     private fun globalProxyCard(): View {
+        if (vpn.requested) return ui.cardView(ui.column(
+            ui.title("Global proxy", 17f),
+            ui.mutedLabel("Disconnect VPN before changing proxies.")))
         val inner = ui.column()
         inner.addView(ui.label("Global proxy", 17f, ui.text, semibold = true))
         inner.addView(ui.spacer(4))
@@ -2683,7 +2702,7 @@ class MainActivity : Activity() {
             val quota = if (!acc.isMuse) acc.serviceLabel + " · " + acc.homeHost
                 else if (snap == null || snap.checkedAt <= 0L) "Quota not checked yet"
                 else {
-                    val stale = System.currentTimeMillis() - snap.checkedAt > 30 * 60 * 1000L
+                    val stale = snap.isStale()
                     val whenText = java.text.DateFormat.getDateTimeInstance(
                         java.text.DateFormat.SHORT, java.text.DateFormat.SHORT)
                         .format(java.util.Date(snap.checkedAt))
@@ -3035,6 +3054,7 @@ class MainActivity : Activity() {
      * while the check ran).
      */
     private fun manualCheckForUpdate() {
+        if (vpn.requested) { toast("Disconnect VPN before checking for updates."); return }
         if (updateChecking) return
         updateChecking = true
         updateCheckMessage = null
@@ -3102,6 +3122,7 @@ class MainActivity : Activity() {
         packageManager.canRequestPackageInstalls()
 
     private fun startUpdate(info: UpdateInfo) {
+        if (vpn.requested) { toast("Disconnect VPN before downloading updates."); return }
         // A download from an earlier tap (or a previous process) may
         // already be running or finished: reuse it, never queue the
         // same .apk twice.
@@ -3409,6 +3430,10 @@ class MainActivity : Activity() {
             show(Screen.Monitor)
             return
         }
+        if (vpn.requested || vpnProxyConflict() || webViews.appliedProxyKey()?.let { it != "direct" } == true) {
+            toast("Background auto-approve is unavailable with VPN or configured proxies. Restart after clearing proxies.")
+            return
+        }
         if (store.accounts.none { it.isMuse && it.autoApprove }) {
             toast("Turn on auto-approve for at least one account first (Manage accounts).")
             return
@@ -3476,77 +3501,719 @@ class MainActivity : Activity() {
 
     private fun accountScreen(id: String): View {
         val acc = store.account(id) ?: return dashboardScreen()
-        acc.lastOpenedAt = System.currentTimeMillis(); store.saveAccounts()
-        val view = webViews.webView(acc)
-        try { view.onResume() } catch (e: Exception) { }
-        (view.parent as? ViewGroup)?.removeView(view)
+        val generation = navigationGeneration
+        val col = ui.column().apply { setBackgroundColor(ui.bg) }
+        val bar = ui.row().apply {
+            setBackgroundColor(ui.card)
+            setPadding(ui.dp(8), ui.dp(8), ui.dp(8), ui.dp(8))
+        }
+        bar.addView(ui.button("‹") { show(Screen.Dashboard) }, ui.lp(ui.wrap, end = 6))
+        val labels = ui.column()
+        labels.addView(ui.label(acc.name, 16f, ui.text, true, translate = false))
+        val hostLabel = ui.mutedLabel(acc.homeHost + " · " + acc.serviceLabel, 11f, translate = false)
+        labels.addView(hostLabel)
+        labels.addView(ui.mutedLabel(vpnStatusText(), 11f, translate = false).also { accountVpnLabel = it })
+        accountHostLabel = hostLabel
+        accountHostAccountId = id
+        bar.addView(labels, ui.lp(0, weight = 1f))
+        val reload = ui.button("↻") {
+            if (accountReadyId == id && webViews.proxyRouteReady(id)) {
+                webViews.existing(id)?.let { view ->
+                    if (acc.isMuse) webViews.quota.refresh(id, view, force = true) else view.reload()
+                }
+            }
+        }.apply { isEnabled = false }
+        val home = ui.button("⌂") {
+            if (accountReadyId == id && webViews.proxyRouteReady(id))
+                webViews.existing(id)?.loadUrl(acc.homeUrl)
+        }.apply { isEnabled = false }
+        bar.addView(reload, ui.lp(ui.wrap, end = 6))
+        bar.addView(home)
+        col.addView(bar)
 
-        val bar = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
+        val frame = FrameLayout(this)
+        val loading = ui.column().apply {
+            gravity = Gravity.CENTER
+            setPadding(ui.dp(20), ui.dp(20), ui.dp(20), ui.dp(20))
+        }
+        val state = ui.label("Preparing secure session…", 15f, ui.text, true)
+        loading.addView(state)
+        val retry = ui.button("Retry", primary = true) { show(Screen.Account(id)) }.apply {
+            visibility = View.GONE
+        }
+        loading.addView(ui.spacer(12))
+        loading.addView(retry)
+        frame.addView(loading, FrameLayout.LayoutParams(ui.match, ui.match))
+        col.addView(frame, LinearLayout.LayoutParams(ui.match, 0, 1f))
+
+        val actions = ui.row().apply {
             setBackgroundColor(ui.card)
             setPadding(ui.dp(10), ui.dp(8), ui.dp(10), ui.dp(8))
         }
-        bar.addView(ui.button("‹") { show(Screen.Dashboard) }, ui.lp(ui.wrap, end = 8))
-        val snap = if (acc.isMuse) store.quota[acc.id] else null
-        val pillText = acc.name + " · " + acc.serviceLabel +
-            (snap?.planRemainingPercent?.let { " · $it%" } ?: "") + "  ▾"
-        bar.addView(ui.chip(pillText, true, translate = false) { quickSwitch(acc.id) },
-            ui.lp(0, weight = 1f, end = 8))
-        bar.addView(ui.button("↻") {
-            if (acc.isMuse) {
-                // Make sure this account's route is the applied one
-                // before its page fetches quota through it.
-                scope.launch {
-                    if (webViews.prepareProxyFor(acc)) {
-                        webViews.quota.refresh(acc.id, view, force = true)
-                    }
-                }
-                toast("Checking quota…")
-            } else {
-                view.reload()
-            }
-        }, ui.lp(ui.wrap, end = 8))
-        bar.addView(ui.button("⌂") { view.loadUrl(acc.homeUrl) }, ui.lp(ui.wrap))
+        actions.addView(ui.button("Switch account", primary = true) { quickSwitch(id) },
+            ui.lp(0, weight = 1f))
+        if (acc.isMuse) actions.addView(ui.button("/ Skills") {
+            if (accountSkillDrafts[id].isNullOrBlank()) showAccountSkills(id)
+            else AlertDialog.Builder(this).setTitle(L10n.tr("/ Skills"))
+                .setItems(arrayOf(L10n.tr("Add skill"), L10n.tr("Local draft"))) { _, which ->
+                    if (which == 0) showAccountSkills(id) else editAccountSkillDraft(id)
+                }.show()
+        }, ui.lp(ui.wrap, start = 8))
+        col.addView(actions)
 
-        val col = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setBackgroundColor(ui.bg)
+        val wanted = { navigationGeneration == generation && (screen as? Screen.Account)?.id == id }
+        accountOpenJob = scope.launch {
+            // Let show() install the loading shell before any WebView mounts.
+            delay(1)
+            if (vpn.requested && (!vpn.networkAllowed || vpnProxyConflict())) {
+                state.text = L10n.tr("VPN must be verified before opening account pages.")
+                retry.visibility = View.VISIBLE
+                loading.addView(ui.button("VPN settings") { show(Screen.Vpn) })
+                return@launch
+            }
+            if (!webViews.prepareProxyFor(acc, wanted)) {
+                if (wanted()) {
+                    state.text = L10n.tr(webViews.proxyApplyFailedMessage(acc))
+                    retry.visibility = View.VISIBLE
+                }
+                return@launch
+            }
+            if (!wanted()) return@launch
+            val view = webViews.webView(acc)
+            val ready = kotlinx.coroutines.withTimeoutOrNull(15_000) {
+                while (wanted() && webViews.existing(id) === view && !webViews.proxyRouteReady(id)) delay(50)
+                wanted() && webViews.existing(id) === view && webViews.proxyRouteReady(id)
+            } == true
+            if (!wanted()) return@launch
+            if (!ready) {
+                webViews.discard(id)
+                state.text = L10n.tr("Session not ready. Try again.")
+                retry.visibility = View.VISIBLE
+                return@launch
+            }
+            accountReadyId = id
+            acc.lastOpenedAt = System.currentTimeMillis()
+            store.saveAccounts()
+            (view.parent as? ViewGroup)?.removeView(view)
+            frame.removeAllViews()
+            frame.addView(view, FrameLayout.LayoutParams(ui.match, ui.match))
+            view.onResume()
+            hostLabel.text = (view.url?.let { Uri.parse(it).host } ?: acc.homeHost) +
+                " · " + acc.serviceLabel + L10n.tr(proxyRouteSuffix(acc))
+            reload.isEnabled = true
+            home.isEnabled = true
+            refreshAutoApproveWatch()
+            syncWebLayer()
         }
-        col.addView(bar, LinearLayout.LayoutParams(ui.match, ui.wrap))
-        // Current host, always visible: a contained sign-in may be on an
-        // IdP host inside this view, and the user must see which one.
-        val routeText = proxyRouteSuffix(acc)
-        val hostLabel = ui.mutedLabel(
-            (view.url?.let { Uri.parse(it).host } ?: acc.homeHost) +
-                " · " + acc.serviceLabel + L10n.tr(routeText), 11f,
-            translate = false)
-        hostLabel.setPadding(ui.dp(12), ui.dp(2), ui.dp(12), ui.dp(4))
-        hostLabel.setBackgroundColor(ui.card)
-        accountHostLabel = hostLabel
-        accountHostAccountId = acc.id
-        col.addView(hostLabel, LinearLayout.LayoutParams(ui.match, ui.wrap))
-        col.addView(view, LinearLayout.LayoutParams(ui.match, 0, 1f))
         return col
     }
 
     private fun quickSwitch(currentId: String) {
-        // Dashboard first (iOS switcher parity), then every account.
-        // show() swaps the whole screen, so the tapped account really
-        // replaces the open one — no navigation stack to fight.
-        val names = listOf("Dashboard") + store.accounts.map { acc ->
-            val q = if (acc.isMuse) {
-                store.quota[acc.id]?.planRemainingPercent?.let { " · $it% left" } ?: ""
-            } else ""
-            (if (acc.id == currentId) "● " else "") + acc.name +
-                " · " + acc.serviceLabel + q
+        val dialog = Dialog(this)
+        val body = ui.column().apply {
+            setPadding(ui.dp(16), ui.dp(12), ui.dp(16), ui.dp(16))
+            background = ui.rounded(ui.card, 24, ui.line)
         }
-        AlertDialog.Builder(this).setTitle(L10n.tr("Switch account"))
-            .setItems(names.map { L10n.tr(it) }.toTypedArray()) { _, which ->
-                if (which == 0) show(Screen.Dashboard)
-                else show(Screen.Account(store.accounts[which - 1].id))
+        val titleRow = ui.row()
+        titleRow.addView(ui.title("Switch account", 20f), ui.lp(0, weight = 1f))
+        titleRow.addView(ui.textButton("Cancel") { dialog.dismiss() })
+        body.addView(titleRow)
+        val search = ui.input("Search accounts by name or email")
+        body.addView(search)
+        body.addView(ui.spacer(10))
+        val grid = ui.column()
+        val scroll = ui.scroll(grid)
+        body.addView(scroll, LinearLayout.LayoutParams(ui.match, 0, 1f))
+        fun draw() {
+            grid.removeAllViews()
+            val accounts = store.accounts.filter { accountMatches(it, search.text.toString()) }
+            val columns = accountGridColumns()
+            if (accounts.isEmpty()) grid.addView(ui.mutedLabel("No accounts found"))
+            for (chunk in accounts.chunked(columns)) {
+                val row = ui.row().apply { gravity = Gravity.TOP }
+                for (acc in chunk) {
+                    val inner = ui.column()
+                    inner.addView(ui.avatarWithStatus(acc.name, acc.colorHex, 28, acc.cookies.isNotEmpty()))
+                    inner.addView(ui.spacer(5))
+                    inner.addView(ui.label(acc.name, 13f, ui.text, true, translate = false).apply {
+                        maxLines = 2
+                        ellipsize = android.text.TextUtils.TruncateAt.END
+                    })
+                    inner.addView(ui.mutedLabel(acc.serviceLabel, 11f, translate = false))
+                    inner.addView(ui.mutedLabel(if (acc.id == currentId) "Current account"
+                        else if (acc.cookies.isNotEmpty()) "Saved session" else "Not logged in", 10f))
+                    val card = ui.cardView(inner) {
+                        dialog.dismiss()
+                        if (acc.id != currentId && store.account(acc.id) != null) show(Screen.Account(acc.id))
+                    }.apply {
+                        minimumHeight = ui.dp(104)
+                        setPadding(ui.dp(9), ui.dp(9), ui.dp(9), ui.dp(9))
+                        if (acc.id == currentId) background = ui.rounded(ui.fill, 16, ui.accent)
+                    }
+                    row.addView(card, LinearLayout.LayoutParams(0, ui.wrap, 1f).apply {
+                        marginStart = ui.dp(3); marginEnd = ui.dp(3)
+                    })
+                }
+                repeat(columns - chunk.size) {
+                    row.addView(ui.spacer(0), LinearLayout.LayoutParams(0, 0, 1f))
+                }
+                grid.addView(row)
+                grid.addView(ui.spacer(8))
             }
-            .setNegativeButton(L10n.tr("Cancel"), null).show()
+        }
+        search.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+            override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+            override fun afterTextChanged(s: Editable?) = draw()
+        })
+        body.addView(ui.button("Dashboard") { dialog.dismiss(); show(Screen.Dashboard) })
+        draw()
+        dialog.setContentView(body)
+        dialog.window?.apply {
+            setBackgroundDrawableResource(android.R.color.transparent)
+            setGravity(Gravity.BOTTOM)
+            setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE or
+                WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN)
+        }
+        dialog.show()
+        dialog.window?.setLayout(ui.match, (resources.displayMetrics.heightPixels * 0.72f).toInt())
+    }
+
+    // ---- Experimental app-only VPN ----
+
+    private fun vpnProxyConflict(): Boolean = store.accounts.any {
+        webViews.effectiveProxy(it).let { e -> e.isActive || e.invalidGlobal }
+    }
+
+    private fun vpnStatusText(): String = when {
+        vpn.selected == null -> L10n.tr("No VPN profile")
+        !vpn.experimentalEnabled -> L10n.tr("Development build required")
+        vpn.requested && vpn.phase.value == VpnPhase.DISCONNECTED -> L10n.tr("VPN required — reconnect")
+        else -> L10n.tr(vpn.phase.value.label)
+    }
+
+    private fun quickVpnCard(): View {
+        val row = ui.row()
+        val details = ui.column(
+            ui.label("Proton VPN · WireGuard", 15f, ui.text, true, translate = false),
+            ui.mutedLabel(vpnStatusText(), 12f, translate = false))
+        vpn.selected?.let { details.addView(ui.mutedLabel(it.label, 11f, translate = false)) }
+        row.addView(details, ui.lp(0, weight = 1f, end = 8))
+        val label = when {
+            !vpn.experimentalEnabled || vpn.selected == null -> "Set up"
+            vpn.busy -> vpn.phase.value.label
+            vpn.connected -> "Disconnect"
+            vpn.requested -> "Reconnect"
+            else -> "Connect"
+        }
+        row.addView(ui.button(label, primary = vpn.experimentalEnabled && vpn.selected != null) {
+            if (!vpn.experimentalEnabled || vpn.selected == null) show(Screen.Vpn)
+            else if (vpn.connected) disconnectVpn() else requestVpnConnect()
+        }.apply { isEnabled = !vpn.busy }, ui.lp(ui.wrap))
+        val card = ui.cardView(row)
+        details.setOnClickListener { show(Screen.Vpn) }
+        details.isClickable = true
+        details.contentDescription = L10n.tr("VPN settings")
+        return card
+    }
+
+    private fun vpnScreen(): View {
+        val col = ui.column()
+        col.addView(header("Proton VPN") { show(Screen.Settings) })
+        col.addView(ui.cardView(ui.column(
+            ui.title(vpnStatusText(), 22f),
+            ui.mutedLabel("WireGuard · SwitchShelf only · Experimental", 13f),
+            ui.spacer(10),
+            ui.mutedLabel(
+                "Import a configuration from your own Proton VPN account. This client is not Proton's official app. Switching VPNs can replace another active Android VPN. DNS, IPv6 and kill switch are not yet device-verified.", 13f)
+        )))
+        col.addView(ui.spacer(12))
+        if (!vpn.experimentalEnabled) {
+            col.addView(ui.mutedLabel("VPN connection is available only in the isolated development APK until safety testing is complete."))
+        } else {
+            val primary = ui.button(when {
+                vpn.busy -> vpn.phase.value.label
+                vpn.connected -> "Disconnect"
+                vpn.requested -> "Reconnect"
+                else -> "Connect"
+            }, primary = true) {
+                if (vpn.connected) disconnectVpn() else requestVpnConnect()
+            }.apply { isEnabled = !vpn.busy && vpn.selected != null }
+            col.addView(primary)
+            if (vpn.requested && !vpn.connected && !vpn.busy) {
+                col.addView(ui.spacer(8))
+                col.addView(ui.button("Allow normal networking") { disconnectVpn() })
+            }
+            col.addView(ui.spacer(12))
+        }
+        col.addView(ui.title("VPN profiles", 18f))
+        col.addView(ui.mutedLabel("The location is the label you assign to your imported provider configuration, not a detected server location.", 12f))
+        col.addView(ui.spacer(8))
+        if (vpn.profiles.value.isEmpty()) col.addView(ui.mutedLabel("No VPN profile"))
+        for (profile in vpn.profiles.value) {
+            val row = ui.row()
+            val profileText = ui.column(
+                ui.label(profile.label, 15f, ui.text, true, translate = false),
+                ui.mutedLabel(if (profile.id == vpn.selectedId) "Selected profile" else "Saved profile", 11f))
+            row.addView(profileText, ui.lp(0, weight = 1f, end = 6))
+            row.addView(ui.button("Select") {
+                if (vpn.select(profile.id)) show(Screen.Vpn) else toast("Disconnect before changing profiles.")
+            }.apply { isEnabled = !vpn.requested && !vpn.busy && profile.id != vpn.selectedId }, ui.lp(ui.wrap, end = 6))
+            row.addView(ui.button("Delete", dangerBtn = true) {
+                confirm("Delete VPN profile?", profile.label, "Delete") {
+                    if (vpn.remove(profile.id)) show(Screen.Vpn) else toast("Disconnect before changing profiles.")
+                }
+            }.apply { isEnabled = !vpn.requested && !vpn.busy }, ui.lp(ui.wrap))
+            col.addView(ui.cardView(row)); col.addView(ui.spacer(8))
+        }
+        col.addView(ui.button("Import WireGuard .conf") { pickVpnProfile() }
+            .apply { isEnabled = !vpn.requested && !vpn.busy })
+        col.addView(ui.spacer(8))
+        col.addView(ui.button("Get Proton VPN configuration") {
+            try {
+                startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://account.protonvpn.com/downloads")))
+            } catch (_: Exception) { toast("No browser found on this device.") }
+        })
+        col.addView(ui.spacer(16))
+        val policy = ui.column()
+        policy.addView(ui.title("Connection policy", 17f))
+        policy.addView(ui.spacer(6))
+        policy.addView(ui.mutedLabel("Account pages are closed and new loads paused during an unverified tunnel. This is not an operating-system kill switch.", 13f))
+        policy.addView(ui.spacer(8))
+        val autoConnect = ui.check("Auto connect when opening SwitchShelf", vpn.autoConnect)
+        autoConnect.isEnabled = vpn.experimentalEnabled && vpn.selected != null
+        autoConnect.setOnClickListener {
+            if (autoConnect.isChecked) {
+                autoConnect.isChecked = false
+                confirm("Enable auto connect?", "SwitchShelf will try the selected VPN on startup if Android permission is already granted. Account loading pauses until handshake verification.",
+                    "Enable") {
+                    if (vpn.setAutoConnect(true)) show(Screen.Vpn) else toast("Settings could not be saved.")
+                }
+            } else if (!vpn.setAutoConnect(false)) {
+                autoConnect.isChecked = true; toast("Settings could not be saved.")
+            }
+        }
+        policy.addView(autoConnect)
+        policy.addView(ui.mutedLabel("Kill switch: not verified. System always-on/lockdown, proxy + VPN and automatic reconnect after service loss are deferred to device testing.", 12f))
+        policy.addView(ui.spacer(8))
+        policy.addView(ui.mutedLabel("Profile keys are encrypted on this device and excluded from SwitchShelf backups. Remove the original .conf file yourself if you no longer need it.", 12f))
+        col.addView(ui.cardView(policy))
+        return ui.page(col)
+    }
+
+    private fun pickVpnProfile() {
+        try {
+            startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                addCategory(Intent.CATEGORY_OPENABLE); type = "*/*"
+            }, REQ_VPN_IMPORT)
+        } catch (_: Exception) { toast("That file could not be read.") }
+    }
+
+    private fun reviewVpnProfile(raw: String) {
+        val name = ui.input("Profile name or location", "Proton VPN")
+        val content = ui.column(
+            ui.mutedLabel("Use only a configuration you obtained from your trusted VPN provider. The private key is not shown.", 13f),
+            ui.spacer(10), name)
+        val dialog = AlertDialog.Builder(this).setTitle(L10n.tr("Import WireGuard .conf"))
+            .setView(ui.page(content))
+            .setNegativeButton(L10n.tr("Cancel"), null)
+            .setPositiveButton(L10n.tr("Save"), null).create()
+        dialog.setOnShowListener {
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+                if (vpn.importProfile(name.text.toString().trim(), raw)) {
+                    dialog.dismiss(); show(Screen.Vpn)
+                } else toast("Could not securely save VPN profile.")
+            }
+        }
+        dialog.show()
+    }
+
+    private fun requestVpnConnect(auto: Boolean = false) {
+        if (!vpn.experimentalEnabled || vpn.selected == null || vpn.busy || vpn.connected) {
+            if (!auto && vpn.selected == null) show(Screen.Vpn)
+            return
+        }
+        if (engine.isRunning || vpnProxyConflict()) {
+            if (!auto) alert("VPN not started", "Finish the group round and disable active proxies first. VPN plus proxy has not been verified.")
+            return
+        }
+        val permission = try { android.net.VpnService.prepare(this) } catch (_: Exception) {
+            toast("VPN permission unavailable."); return
+        }
+        if (permission != null) {
+            if (auto) return // never silently request OS permission on startup
+            vpn.markPermission()
+            try { startActivityForResult(permission, REQ_VPN_PERMISSION) }
+            catch (_: Exception) { vpn.permissionDenied() }
+        } else beginVpnConnect()
+    }
+
+    private fun beginVpnConnect() {
+        if (engine.isRunning || vpnProxyConflict() || !vpn.requireTunnel()) {
+            vpn.permissionDenied()
+            return
+        }
+        AutoApproveService.stopForRouteChange(this)
+        aaWatchedIds = emptyList()
+        webViews.close()
+        syncWebLayer()
+        accountReadyId = null
+        vpn.startConnection()
+    }
+
+    private fun disconnectVpn() {
+        if (vpn.busy || engine.isRunning) return
+        confirm("Disconnect and allow normal networking?",
+            "New requests can use your normal IP again. Existing account pages will be closed.",
+            "Disconnect") {
+            aaWatchedIds = emptyList()
+            webViews.close(); syncWebLayer(); accountReadyId = null
+            vpn.stopConnection()
+        }
+    }
+
+    // ---- Local Skill Manager: instructions, never execution ----
+
+    private fun skillManagerScreen(): View {
+        val content = ui.column()
+        content.addView(header("Skill Manager") { show(Screen.Settings) })
+        val summary = ui.title("", 18f)
+        content.addView(summary)
+        content.addView(ui.mutedLabel(
+            "Local instructions only. Enabled skills can be selected for a draft; they never run or send automatically.", 12f))
+        content.addView(ui.spacer(12))
+        val buttons = ui.row()
+        buttons.addView(ui.button("Create skill", primary = true) { editLocalSkill(null) },
+            ui.lp(0, weight = 1f, end = 6))
+        buttons.addView(ui.button("Import .md") { pickSkillFile() }, ui.lp(0, weight = 1f))
+        content.addView(buttons)
+        content.addView(ui.spacer(8))
+        content.addView(ui.button("Copy existing group skills") {
+            confirm("Copy existing group skills?",
+                "Copies old group snippets into the local library with their group scope. The originals are unchanged.",
+                "Copy") {
+                if (skillRegistry.importGroupCopies(store.groups)) show(Screen.Skills)
+                else toast("Skills could not be saved.")
+            }
+        })
+        content.addView(ui.spacer(12))
+        val search = ui.input("Search skills", skillQuery)
+        content.addView(search)
+        val filters = ui.row()
+        val list = ui.column()
+        fun draw() {
+            val all = skillRegistry.all
+            summary.text = if (L10n.isIndonesian)
+                "${all.size} terpasang · ${all.count { it.enabled }} aktif"
+            else "${all.size} installed · ${all.count { it.enabled }} active"
+            filters.removeAllViews()
+            for ((value, label) in listOf("all" to "All", "on" to "Active", "off" to "Inactive")) {
+                filters.addView(ui.chip(label, skillFilter == value) {
+                    skillFilter = value; draw()
+                }, ui.lp(ui.wrap, end = 6))
+            }
+            list.removeAllViews()
+            if (skillRegistry.loadFailed) {
+                list.addView(ui.mutedLabel("The skills file could not be read. It has not been overwritten."))
+                return
+            }
+            val q = skillQuery.trim().lowercase(Locale.ROOT)
+            val matches = all.filter { item ->
+                (skillFilter == "all" || (skillFilter == "on") == item.enabled) &&
+                    (item.name + " " + item.description + " " + item.slug + " " +
+                        item.scope.label + " " + skillTargetLabel(item)).lowercase(Locale.ROOT).contains(q)
+            }
+            if (matches.isEmpty()) list.addView(ui.mutedLabel("No skills found"))
+            for (skill in matches) {
+                val row = ui.row()
+                val details = ui.column()
+                details.addView(ui.label(skill.name, 16f, ui.text, true, translate = false))
+                if (skill.description.isNotBlank()) details.addView(ui.mutedLabel(skill.description, 12f, translate = false).apply { maxLines = 2 })
+                details.addView(ui.label(skillTargetLabel(skill), 11f, ui.accent, translate = false))
+                details.addView(ui.textButton("Edit") { editLocalSkill(skill) })
+                row.addView(details, ui.lp(0, weight = 1f, end = 6))
+                val toggle = android.widget.Switch(this).apply {
+                    isChecked = skill.enabled
+                    contentDescription = skill.name + " · " + L10n.tr("Enabled")
+                    minimumHeight = ui.dp(48)
+                }
+                toggle.setOnCheckedChangeListener { _, checked ->
+                    if (skillRegistry.save(skill.copy(enabled = checked,
+                            revision = skill.revision + 1, updatedAt = System.currentTimeMillis()))) {
+                        draw()
+                    } else {
+                        toggle.setOnCheckedChangeListener(null)
+                        toggle.isChecked = skill.enabled
+                        toast("Skills could not be saved.")
+                        draw()
+                    }
+                }
+                row.addView(toggle)
+                list.addView(ui.cardView(row))
+                list.addView(ui.spacer(8))
+            }
+        }
+        content.addView(ui.spacer(8))
+        content.addView(HorizontalScrollView(this).apply { addView(filters); isHorizontalScrollBarEnabled = false })
+        content.addView(ui.spacer(10))
+        content.addView(list)
+        search.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+            override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+            override fun afterTextChanged(s: Editable?) { skillQuery = s?.toString().orEmpty(); draw() }
+        })
+        draw()
+        return ui.page(content)
+    }
+
+    private fun skillTargetLabel(skill: LocalSkill): String {
+        val target = when (skill.scope) {
+            LocalSkillScope.ACCOUNT -> store.account(skill.targetId)?.name
+            LocalSkillScope.GROUP_CHAT -> store.group(skill.targetId)?.name
+            else -> null
+        }
+        return L10n.tr(skill.scope.label) +
+            if (skill.scope == LocalSkillScope.ACCOUNT || skill.scope == LocalSkillScope.GROUP_CHAT)
+                " · " + (target ?: L10n.tr("Target unavailable")) else ""
+    }
+
+    private fun editLocalSkill(existing: LocalSkill?, imported: Triple<String, String, String>? = null) {
+        val body = ui.column().apply { setPadding(ui.dp(16), ui.dp(8), ui.dp(16), ui.dp(16)) }
+        val name = ui.input("Skill name", existing?.name ?: imported?.first.orEmpty())
+        val description = ui.input("Description", existing?.description ?: imported?.second.orEmpty(), true, 2)
+        val instructions = ui.input("Instructions (Markdown)", existing?.content ?: imported?.third.orEmpty(), true, 7)
+        // Do not let Android offer the instructions to its autofill provider.
+        instructions.importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO
+        body.addView(name)
+        body.addView(ui.spacer(8)); body.addView(description)
+        body.addView(ui.spacer(8)); body.addView(instructions)
+        var selectedScope = existing?.scope ?: LocalSkillScope.MANUAL
+        var targetId = existing?.targetId
+        val scopeButton = ui.button("") {}
+        val targetButton = ui.button("") {}
+        fun drawScope() {
+            scopeButton.text = L10n.tr(selectedScope.label)
+            targetButton.visibility = if (selectedScope == LocalSkillScope.ACCOUNT ||
+                selectedScope == LocalSkillScope.GROUP_CHAT) View.VISIBLE else View.GONE
+            targetButton.text = if (selectedScope == LocalSkillScope.ACCOUNT)
+                store.account(targetId)?.name ?: L10n.tr("Choose target")
+            else store.group(targetId)?.name ?: L10n.tr("Choose target")
+        }
+        scopeButton.setOnClickListener {
+            val options = LocalSkillScope.values()
+            AlertDialog.Builder(this).setTitle(L10n.tr("Scope"))
+                .setItems(options.map { L10n.tr(it.label) }.toTypedArray()) { _, which ->
+                    if (selectedScope != options[which]) targetId = null
+                    selectedScope = options[which]; drawScope()
+                }.show()
+        }
+        targetButton.setOnClickListener {
+            val targets = if (selectedScope == LocalSkillScope.ACCOUNT)
+                store.accounts.filter { it.isMuse }.map { it.id to it.name }
+            else store.groups.map { it.id to it.name }
+            if (targets.isEmpty()) { toast("No targets found"); return@setOnClickListener }
+            AlertDialog.Builder(this).setTitle(L10n.tr("Choose target"))
+                .setItems(targets.map { it.second }.toTypedArray()) { _, which ->
+                    targetId = targets[which].first; drawScope()
+                }.show()
+        }
+        body.addView(ui.spacer(8)); body.addView(ui.mutedLabel("Scope")); body.addView(scopeButton)
+        body.addView(targetButton); drawScope()
+        val enabled = ui.check("Enabled", existing?.enabled ?: false)
+        if (imported != null) {
+            enabled.isEnabled = false
+            body.addView(ui.mutedLabel("Review the imported instructions. Imports are saved disabled; only name, description and Markdown are imported."))
+        }
+        body.addView(enabled)
+        if (existing != null) body.addView(ui.button("Export .md") { exportSkill(existing) })
+        val title = if (imported != null) "Review imported skill" else if (existing == null) "Create skill" else "Edit skill"
+        val dialog = AlertDialog.Builder(this).setTitle(L10n.tr(title))
+            .setView(ui.scroll(body))
+            .setNegativeButton(L10n.tr("Cancel"), null)
+            .setPositiveButton(L10n.tr("Save"), null)
+        if (existing != null) dialog.setNeutralButton(L10n.tr("Delete"), null)
+        val shown = dialog.create()
+        shown.setOnShowListener {
+            shown.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+                val n = name.text.toString().trim()
+                val d = description.text.toString().trim()
+                val c = instructions.text.toString()
+                val scoped = selectedScope == LocalSkillScope.ACCOUNT || selectedScope == LocalSkillScope.GROUP_CHAT
+                val validTarget = when (selectedScope) {
+                    LocalSkillScope.ACCOUNT -> store.account(targetId)?.isMuse == true
+                    LocalSkillScope.GROUP_CHAT -> store.group(targetId) != null
+                    else -> true
+                }
+                if (n.isBlank() || n.length > 80 || d.length > 500 || c.isBlank() ||
+                    c.toByteArray(Charsets.UTF_8).size > SkillRegistry.MAX_CONTENT_BYTES || !validTarget) {
+                    toast("Enter a name, valid target and instructions (maximum 64 KB).")
+                    return@setOnClickListener
+                }
+                val slug = skillRegistry.uniqueSlug(n, existing?.id)
+                val now = System.currentTimeMillis()
+                val item = LocalSkill(id = existing?.id ?: java.util.UUID.randomUUID().toString(),
+                    name = n, slug = slug, description = d, content = c,
+                    enabled = imported == null && enabled.isChecked, scope = selectedScope,
+                    targetId = targetId.takeIf { scoped }, source = existing?.source ?: if (imported != null) "imported" else "created",
+                    revision = (existing?.revision ?: 0) + 1,
+                    createdAt = existing?.createdAt ?: now, updatedAt = now)
+                // A colliding name is saved as a distinct shortcut; never overwrite another skill.
+                fun save() {
+                    if (skillRegistry.save(item)) {
+                        shown.dismiss(); show(Screen.Skills)
+                    } else toast("Skills could not be saved.")
+                }
+                if (skillRegistry.all.any { it.id != item.id && it.name.equals(n, ignoreCase = true) })
+                    confirm("Duplicate skill name", "Save as a separate skill with shortcut /$slug?", "Save") { save() }
+                else save()
+            }
+            if (existing != null) shown.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener {
+                confirm("Delete skill?", existing.name, "Delete") {
+                    if (skillRegistry.remove(existing.id)) { shown.dismiss(); show(Screen.Skills) }
+                    else toast("Skills could not be saved.")
+                }
+            }
+        }
+        shown.show()
+    }
+
+    private fun pickSkillFile() {
+        try {
+            startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                addCategory(Intent.CATEGORY_OPENABLE); type = "*/*"
+            }, REQ_SKILL_IMPORT)
+        } catch (_: Exception) { toast("That file could not be read.") }
+    }
+
+    private fun exportSkill(skill: LocalSkill) {
+        pendingSkillExport = SkillRegistry.exportMarkdown(skill)
+        try {
+            startActivityForResult(Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+                addCategory(Intent.CATEGORY_OPENABLE); type = "text/markdown"
+                putExtra(Intent.EXTRA_TITLE, skill.slug + ".md")
+            }, REQ_SKILL_EXPORT)
+        } catch (_: Exception) { pendingSkillExport = null; toast("Skill could not be exported.") }
+    }
+
+    private fun chooseSkill(accountId: String? = null, groupId: String? = null, insert: (LocalSkill) -> Unit) {
+        val dialog = AlertDialog.Builder(this)
+        val body = ui.column().apply { setPadding(ui.dp(16), ui.dp(8), ui.dp(16), ui.dp(8)) }
+        val search = ui.input("Search skills")
+        body.addView(search)
+        val list = ui.column(); body.addView(list)
+        val shown = dialog.setTitle(L10n.tr("/ Skills")).setView(ui.scroll(body))
+            .setNegativeButton(L10n.tr("Cancel"), null).create()
+        fun draw() {
+            list.removeAllViews()
+            val q = search.text.toString().trim().lowercase(Locale.ROOT)
+            val matches = skillRegistry.all.filter {
+                it.eligible(accountId, groupId) &&
+                    (it.name + " " + it.slug + " " + it.description).lowercase(Locale.ROOT).contains(q)
+            }
+            if (matches.isEmpty()) list.addView(ui.mutedLabel("No eligible enabled skills"))
+            for (skill in matches) {
+                list.addView(ui.button(skill.name) {
+                    val preview = ui.mutedLabel(skill.content, 14f, translate = false)
+                    val padded = ui.page(preview)
+                    AlertDialog.Builder(this).setTitle(skill.name).setView(padded)
+                        .setNegativeButton(L10n.tr("Cancel"), null)
+                        .setPositiveButton(L10n.tr("Add to draft")) { _, _ ->
+                            val latest = skillRegistry.all.firstOrNull { it.id == skill.id }
+                            if (latest == null || latest.revision != skill.revision || !latest.eligible(accountId, groupId)) {
+                                toast("Skill changed; select it again.")
+                            } else {
+                                shown.dismiss(); insert(latest)
+                            }
+                        }.show()
+                }.apply { text = skill.name })
+                list.addView(ui.spacer(4))
+            }
+        }
+        search.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+            override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+            override fun afterTextChanged(s: Editable?) = draw()
+        })
+        draw()
+        shown.show()
+    }
+
+    private fun showAccountSkills(id: String) {
+        if (store.account(id)?.isMuse != true || (screen as? Screen.Account)?.id != id) return
+        chooseSkill(accountId = id) { skill ->
+            if ((screen as? Screen.Account)?.id != id) return@chooseSkill
+            val previous = accountSkillDrafts[id].orEmpty()
+            val draft = (previous + if (previous.isNotBlank()) "\n\n" else "") + skill.content
+            if (draft.length > 64 * 1024) { toast("Draft is too large."); return@chooseSkill }
+            accountSkillDrafts[id] = draft
+            editAccountSkillDraft(id)
+        }
+    }
+
+    private fun editAccountSkillDraft(id: String) {
+        val input = ui.input("Local draft", accountSkillDrafts[id].orEmpty(), true, 6).apply {
+            importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO
+        }
+        val section = ui.column(ui.mutedLabel("Review your draft before adding it to Muse. Nothing is sent automatically."), ui.spacer(8), input)
+        val dialog = AlertDialog.Builder(this).setTitle(L10n.tr("Local draft"))
+            .setView(ui.page(section))
+            .setNegativeButton(L10n.tr("Cancel"), null)
+            .setNeutralButton(L10n.tr("Save draft"), null)
+            .setPositiveButton(L10n.tr("Insert into Muse"), null).create()
+        dialog.setOnShowListener {
+            dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener {
+                val draft = input.text.toString()
+                if (draft.length > 64 * 1024) { toast("Draft is too large."); return@setOnClickListener }
+                accountSkillDrafts[id] = draft; dialog.dismiss()
+            }
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+                val draft = input.text.toString()
+                if (draft.isBlank() || draft.length > 64 * 1024) {
+                    toast("Draft is empty or too large."); return@setOnClickListener
+                }
+                accountSkillDrafts[id] = draft
+                val view = webViews.existing(id)
+                if ((screen as? Screen.Account)?.id != id || accountReadyId != id ||
+                    view == null || !webViews.proxyRouteReady(id)) {
+                    toast("Session not ready. Try again."); return@setOnClickListener
+                }
+                // Use a unique visible editable Muse composer only. No
+                // click, keyboard submit, form submit or general DOM fallback.
+                val script = """
+                    (() => {
+                      if (location.protocol !== 'https:' ||
+                          !(location.hostname === 'muse.ai' || location.hostname.endsWith('.muse.ai'))) return false;
+                      const nodes = Array.from(document.querySelectorAll('textarea#prompt-textarea, textarea[data-testid="prompt-textarea"], [contenteditable="true"][data-testid="prompt-textarea"]'))
+                        .filter(e => e.getClientRects().length > 0 && !e.disabled && !e.readOnly);
+                      if (nodes.length !== 1) return false;
+                      const el = nodes[0], addition = ${JSONObject.quote(draft)};
+                      if (el.tagName === 'TEXTAREA') {
+                        const old = el.value;
+                        const next = old + (old ? '\n\n' : '') + addition;
+                        const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set;
+                        setter.call(el, next);
+                        el.dispatchEvent(new Event('input', { bubbles: true }));
+                        return el.value === next;
+                      }
+                      // Contenteditable frameworks can have complex state.
+                      // Do not overwrite them without a tested adapter.
+                      return false;
+                    })()
+                """.trimIndent()
+                val generation = navigationGeneration
+                dialog.getButton(AlertDialog.BUTTON_POSITIVE).isEnabled = false
+                view.evaluateJavascript(script) { result ->
+                    if (generation != navigationGeneration || webViews.existing(id) !== view) return@evaluateJavascript
+                    if (result == "true") {
+                        accountSkillDrafts.remove(id); dialog.dismiss(); toast("Added to draft")
+                    } else {
+                        dialog.getButton(AlertDialog.BUTTON_POSITIVE).isEnabled = true
+                        toast("Muse composer not supported. Your local draft is kept; you can copy it manually.")
+                    }
+                }
+            }
+        }
+        dialog.show()
     }
 
     // ---- Add account ----
@@ -3982,7 +4649,7 @@ class MainActivity : Activity() {
     private fun deleteAccounts(
         ids: Set<String>, returnTo: Screen = Screen.Manage
     ) {
-        for (id in ids) webViews.purgeAccount(id)
+        for (id in ids) { webViews.purgeAccount(id); accountSkillDrafts.remove(id) }
         webViews.quota.forget(ids)
         store.accounts.removeAll { it.id in ids }
         // Group members are left in place on purpose, like iOS: the engine
@@ -3998,6 +4665,8 @@ class MainActivity : Activity() {
     // ---- Dedicated proxy (per account; Android route is process-wide) ----
 
     private fun proxyScreen(id: String): View {
+        if (vpn.requested) return ui.page(header("Proxy") { show(proxyReturn) },
+            ui.mutedLabel("Disconnect VPN before changing proxies."))
         val acc = store.account(id) ?: return manageScreen()
         val existing = acc.proxy
         var type = existing?.type ?: ProxyType.HTTP
@@ -4466,6 +5135,56 @@ class MainActivity : Activity() {
                     else "Backup saved. Keep it like a password, delete copies you do not need.")
                 } catch (e: Exception) { toast("The backup could not be written.") }
             }
+            REQ_VPN_PERMISSION -> {
+                if (resultCode == RESULT_OK) beginVpnConnect()
+                else { vpn.permissionDenied(); toast("VPN permission denied.") }
+            }
+            REQ_VPN_IMPORT -> {
+                if (resultCode != RESULT_OK) return
+                val uri = data?.data ?: return
+                scope.launch {
+                    val raw = withContext(Dispatchers.IO) {
+                        try {
+                            val conf = contentResolver.openInputStream(uri)?.use {
+                                SkillRegistry.readUtf8(it, VpnController.MAX_CONFIG_BYTES)
+                            } ?: return@withContext null
+                            vpn.validate(conf)
+                            conf
+                        } catch (_: Exception) { null }
+                    }
+                    if (raw == null) toast("Invalid or unsupported WireGuard configuration.")
+                    else if (screen == Screen.Vpn) reviewVpnProfile(raw)
+                }
+            }
+            REQ_SKILL_IMPORT -> {
+                if (resultCode != RESULT_OK) return
+                val uri = data?.data ?: return
+                scope.launch {
+                    val parsed = withContext(Dispatchers.IO) {
+                        try {
+                            val markdown = contentResolver.openInputStream(uri)?.use {
+                                SkillRegistry.readUtf8(it, SkillRegistry.MAX_IMPORT_BYTES)
+                            } ?: return@withContext null
+                            SkillRegistry.parseMarkdown(markdown)
+                        } catch (_: Exception) { null }
+                    }
+                    if (parsed == null) toast("Invalid or oversized skill file.")
+                    else if (screen == Screen.Skills) editLocalSkill(null, parsed)
+                }
+            }
+            REQ_SKILL_EXPORT -> {
+                val text = pendingSkillExport; pendingSkillExport = null
+                val uri = data?.data
+                if (resultCode != RESULT_OK || uri == null || text == null) return
+                scope.launch {
+                    val ok = withContext(Dispatchers.IO) {
+                        try {
+                            contentResolver.openOutputStream(uri)?.use { it.write(text.toByteArray(Charsets.UTF_8)); true } ?: false
+                        } catch (_: Exception) { false }
+                    }
+                    toast(if (ok) "Skill exported." else "Skill could not be exported.")
+                }
+            }
             REQ_GROUP_PHOTO -> {
                 if (resultCode != RESULT_OK) return
                 val uris = mutableListOf<Uri>()
@@ -4696,6 +5415,9 @@ class MainActivity : Activity() {
         val group = store.group(groupId) ?: return groupsScreen()
         if (chipGroupId != groupId) {
             chipGroupId = groupId; chipTargets.clear(); chipAuto = false
+            // Attachments and quotes are not shared across groups.
+            pendingAttachments.clear()
+            quoteMessage = null
         }
         val col = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL; setBackgroundColor(ui.bg)
@@ -4736,13 +5458,24 @@ class MainActivity : Activity() {
         }
         col.addView(chipScroll)
 
-        val composer = ui.input("Message…  @all, @name, or @Muse", multiline = true, minLines = 2)
+        val composer = ui.input("Message…  @all, @name, or @Muse", groupDrafts[groupId].orEmpty(),
+            multiline = true, minLines = 2)
         threadComposer = composer
         val inputRow = ui.row()
         inputRow.setPadding(ui.dp(12), ui.dp(6), ui.dp(12), ui.dp(4))
         inputRow.addView(ui.button("@") { mentionPicker(groupId) }, ui.lp(ui.wrap, end = 8))
         inputRow.addView(composer, ui.lp(0, weight = 1f))
         col.addView(inputRow)
+        col.addView(ui.button("/ Skills") {
+            chooseSkill(groupId = groupId) { skill ->
+                if ((screen as? Screen.Thread)?.groupId == groupId) {
+                    val separator = if (composer.text.isNotEmpty()) "\n\n" else ""
+                    if (composer.text.length + separator.length + skill.content.length <= 64 * 1024)
+                        composer.append(separator + skill.content)
+                    else toast("Draft is too large.")
+                }
+            }
+        })
 
         val actions = ui.row()
         actions.setPadding(ui.dp(12), ui.dp(4), ui.dp(12), ui.dp(14))
@@ -4848,6 +5581,10 @@ class MainActivity : Activity() {
                     ui.lp(0, weight = 1f))
             } else {
                 actions.addView(ui.button("Send", primary = true) {
+                    if (vpn.requested && (!vpn.networkAllowed || vpnProxyConflict())) {
+                        toast("VPN must be verified before opening account pages.")
+                        return@button
+                    }
                     val text = threadComposer?.text?.toString() ?: ""
                     val refusal = engine.send(
                         groupId, text, chipTargets.toList(), chipAuto,
@@ -4858,6 +5595,7 @@ class MainActivity : Activity() {
                     if (refusal != null) alert("Not sent", refusal)
                     else {
                         threadComposer?.setText("")
+                        groupDrafts.remove(groupId)
                         quoteMessage = null
                         pendingAttachments.clear()
                         updateThread(groupId, scrollToBottom = true)
@@ -5362,7 +6100,7 @@ class MainActivity : Activity() {
 
         col.addView(ui.spacer(18))
         col.addView(ui.label("Skills (this group)", 16f, ui.text, true))
-        col.addView(ui.mutedLabel("Manual snippets shared with the group, like iOS — there is no skill library on the phone yet.", 12f))
+        col.addView(ui.mutedLabel("Manual snippets shared with the group. To add a local library skill explicitly, use / Skills in the group composer.", 12f))
         col.addView(ui.spacer(8))
         val skillsCol = ui.column()
         col.addView(skillsCol)

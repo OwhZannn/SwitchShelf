@@ -57,7 +57,10 @@ android {
         }
     }
 
+    buildFeatures { buildConfig = true }
+
     buildTypes {
+        debug { applicationIdSuffix = ".dev"; versionNameSuffix = "-dev" }
         release {
             // No minification: nothing to gain at this size, and R8 keep-rule
             // surprises are exactly the kind of first-CI failure to avoid.
@@ -80,11 +83,15 @@ android {
 }
 
 dependencies {
-    // Deliberately tiny: platform Views + org.json, no Compose, no
+    // Platform Views + org.json, no Compose, no
     // AppCompat. androidx.webkit 1.12.0 carries the Multi-Profile API
     // (ProfileStore / WebViewCompat.setProfile, since 1.9) and
     // CookieManagerCompat.getCookieInfo; coroutines for the send/poll
     // engine. Nothing else.
     implementation("androidx.webkit:webkit:1.12.0")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
+    // Official embeddable WireGuard tunnel; activated only in developer APKs
+    // until real-device leak/route/lifecycle validation is complete.
+    implementation("com.wireguard.android:tunnel:1.0.20260102")
+    testImplementation("junit:junit:4.13.2")
 }

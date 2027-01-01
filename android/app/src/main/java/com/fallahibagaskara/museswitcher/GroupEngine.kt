@@ -224,7 +224,10 @@ class GroupEngine(
             store.saveGroups()
         }
         for (accountId in sentAccountIds) {
-            webViewsByAccount[accountId]?.evaluateJavascript(webViews.scripts.groupStop(), null)
+            val view = webViewsByAccount[accountId]
+            if (view != null && webViews.existing(accountId) === view && webViews.proxyRouteReady(accountId)) {
+                try { view.evaluateJavascript(webViews.scripts.groupStop(), null) } catch (_: Exception) {}
+            }
         }
         cleanupPageJobs()
         teardown(groupId)
@@ -665,7 +668,7 @@ class GroupEngine(
         val eligible = eligibleMembers(group)
         val role = group.members.firstOrNull { it.accountId == accountId }?.role
         val fingerprint = group.sharedContext + "|" +
-            group.skills.filter { it.enabled }.joinToString(",") { it.name } + "|" + (role ?: "")
+            group.skills.filter { it.enabled }.joinToString(",") { it.id + ":" + it.name + ":" + it.content.hashCode() } + "|" + (role ?: "")
         val syncKey = "$groupId|$accountId"
         var a2aInstruction: String? = null
         if (a2aHop != null && group.workflowMode == GroupWorkflowMode.A2A_RELAY &&
@@ -1190,7 +1193,7 @@ class GroupEngine(
             val routeReady = accountId == null || webViews.proxyRouteReady(accountId)
             lastRouteReady = routeReady
             if (routeReady && url != null &&
-                (android.net.Uri.parse(url).host ?: "").endsWith("muse.ai")
+                (android.net.Uri.parse(url).host ?: "").let { it == "muse.ai" || it.endsWith(".muse.ai") }
             ) {
                 if (view.progress >= 100) return true
                 if (System.currentTimeMillis() - start > 20_000) return true

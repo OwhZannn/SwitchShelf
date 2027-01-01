@@ -60,6 +60,16 @@ class AutoApproveService : Service() {
         private const val PREFS = "auto_approve_bg"
         private const val KEY_ENABLED = "enabled"
 
+        private var instance: AutoApproveService? = null
+
+        /** Main-thread synchronous teardown before any app-wide proxy change. */
+        fun stopForRouteChange(context: Context) {
+            context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                .edit().putBoolean(KEY_ENABLED, false).apply()
+            instance?.shutdown()
+            context.stopService(Intent(context, AutoApproveService::class.java))
+        }
+
         @Volatile var running: Boolean = false
             private set
 
@@ -114,6 +124,7 @@ class AutoApproveService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        instance = this
         L10n.init(this) // notification wording follows the app language
         store = AppStore(this)
         val nm = getSystemService(NotificationManager::class.java)
@@ -125,7 +136,8 @@ class AutoApproveService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.action == ACTION_STOP) {
+        if (intent?.action == ACTION_STOP || !isEnabled(this) ||
+            !WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)) {
             shutdown()
             return START_NOT_STICKY
         }
@@ -153,6 +165,7 @@ class AutoApproveService : Service() {
     }
 
     override fun onDestroy() {
+        if (instance === this) instance = null
         running = false
         handler.removeCallbacksAndMessages(null)
         views.values.forEach { v ->
@@ -165,21 +178,29 @@ class AutoApproveService : Service() {
     private fun shutdown() {
         running = false
         handler.removeCallbacksAndMessages(null)
+        views.values.forEach { v ->
+            try { v.stopLoading(); v.destroy() } catch (_: Exception) {}
+        }
+        views.clear()
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
     }
 
-    private fun eligibleAccounts(): List<MuseAccount> =
+    private fun eligibleAccounts(): List<MuseAccount> {
+        if (!WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE) || VpnController.protectionRequested(this)) return emptyList()
+        if (store.accounts.any { GlobalProxyStore.effective(this, it).let { e ->
+                e.isActive || e.invalidGlobal } }) return emptyList()
         // Muse-only feature, and effectively-proxied accounts are
         // skipped (above): own proxy wins, else the global proxy,
         // and an invalid stored global proxy also skips (fail
         // closed, never fetch direct).
-        store.accounts.filter {
+        return store.accounts.filter {
             it.isMuse && it.autoApprove &&
                 GlobalProxyStore.effective(this, it).let { eff ->
                     eff.settings == null && !eff.invalidGlobal
                 }
         }
+    }
 
     /** The batch watched right now: max [MAX_ACCOUNTS], rotating. */
     private fun watchedAccounts(): List<MuseAccount> {
@@ -209,9 +230,8 @@ class AutoApproveService : Service() {
     @Suppress("SetJavaScriptEnabled")
     private fun makeView(account: MuseAccount): WebView {
         val view = WebView(applicationContext)
-        if (WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)) {
-            WebViewCompat.setProfile(view, account.id)
-        }
+        check(WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE))
+        WebViewCompat.setProfile(view, account.id)
         val s = view.settings
         s.javaScriptEnabled = true
         s.domStorageEnabled = true

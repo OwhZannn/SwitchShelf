@@ -2,6 +2,7 @@ package com.fallahibagaskara.museswitcher
 
 import android.annotation.SuppressLint
 import android.app.AlertDialog
+import android.app.ActivityManager
 import android.content.ContentValues
 import android.content.Context
 import android.app.DownloadManager
@@ -41,6 +42,9 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
@@ -390,6 +394,12 @@ class WebViewManager(
     // "direct" = override cleared); [loadedProxyKey] is the route
     // each account's live page was loaded under, so a page loaded
     // under another account's proxy is reloaded before use.
+    var networkPermission: (MuseAccount) -> Boolean = { true }
+    private var shuttingDown = false
+    private val proxyMutex = Mutex()
+    // ProxyController has no cancellation API. After a missing callback we
+    // cannot prove which route Chromium will apply later; require restart.
+    private var proxyTransitionUncertain = false
     private var appliedProxyKey: String? = null
     private var appliedProxyAccountId: String? = null
     private var appliedProxySettings: AccountProxySettings? = null
@@ -444,7 +454,7 @@ class WebViewManager(
     fun proxyRouteReady(accountId: String): Boolean {
         val account = store.account(accountId) ?: return false
         val key = effectiveProxyKey(account)
-        return appliedProxyKey == key && loadedProxyKey[accountId] == key
+        return networkPermission(account) && !proxyTransitionUncertain && appliedProxyKey == key && loadedProxyKey[accountId] == key
     }
 
     /**
@@ -458,7 +468,19 @@ class WebViewManager(
      * No fallback rule is ever added: a dead proxy fails the load
      * instead of silently using the phone's real IP.
      */
-    suspend fun prepareProxyFor(account: MuseAccount): Boolean {
+    suspend fun prepareProxyFor(
+        account: MuseAccount, stillWanted: () -> Boolean = { true }
+    ): Boolean = proxyMutex.withLock {
+        if (shuttingDown || proxyTransitionUncertain || !stillWanted() || store.account(account.id) == null || !networkPermission(account))
+            return@withLock false
+        // Do not tear down a native proxy request halfway through a
+        // cancelled coroutine; its listener determines when another may start.
+        val result = withContext(NonCancellable) { applyProxyFor(account) }
+        if (shuttingDown) close()
+        !shuttingDown && result && stillWanted() && networkPermission(account) && effectiveProxyKey(account) == appliedProxyKey
+    }
+
+    private suspend fun applyProxyFor(account: MuseAccount): Boolean {
         val effective = effectiveProxy(account)
         if (effective.invalidGlobal) {
             // Fail closed: a stored-but-broken global proxy must
@@ -468,6 +490,9 @@ class WebViewManager(
         }
         val settings = effective.settings
         val key = effective.key
+        if (settings?.passwordCipher != null && ProxyPasswordCrypto.decrypt(settings.passwordCipher) == null) {
+            return false // a missing key must not silently become unauthenticated
+        }
         if (appliedProxyKey == key) {
             appliedProxyAccountId = account.id
             appliedProxySettings = settings
@@ -487,6 +512,18 @@ class WebViewManager(
             Log.d(NAV_TAG, "decision=proxy-unsupported")
             return false
         }
+        // Detach/destroy other-route pages before applying app-wide override;
+        // onPause alone cannot stop WebSocket, timer, or service-worker traffic.
+        if (key != "direct") AutoApproveService.stopForRouteChange(context)
+        webViews.keys.toList().filter { id ->
+            id != account.id && store.account(id)?.let { effectiveProxyKey(it) } != key
+        }.forEach(::discard)
+        // The target's old document might have open connections on another
+        // route. Destroy it rather than exposing it through the new route.
+        if (loadedProxyKey[account.id]?.let { it != key } == true) discard(account.id)
+        appliedProxyKey = null
+        appliedProxySettings = null
+        appliedProxySource = null
         val executor = Executor { runnable -> runnable.run() }
         val applied = withTimeoutOrNull(5_000) {
             suspendCancellableCoroutine<Boolean> { cont ->
@@ -524,8 +561,9 @@ class WebViewManager(
                     if (cont.isActive) cont.resume(false)
                 }
             }
-        } ?: false
-        if (applied) {
+        }
+        if (applied == null) proxyTransitionUncertain = true
+        if (applied == true) {
             appliedProxyKey = key
             appliedProxyAccountId = account.id
             appliedProxySettings = settings
@@ -533,9 +571,11 @@ class WebViewManager(
             Log.d(NAV_TAG, "decision=proxy-applied type=${settings?.type?.raw ?: "direct"}" +
                 " source=${effective.source?.name?.lowercase(Locale.ROOT) ?: "direct"}")
         } else {
+            // Never leave an interactive page attached on a failed override.
+            webViews.keys.toList().forEach(::discard)
             Log.d(NAV_TAG, "decision=proxy-apply-failed")
         }
-        return applied
+        return applied == true
     }
 
     /**
@@ -546,13 +586,12 @@ class WebViewManager(
      * do not keep using the old proxy.
      */
     fun onProxySaved(account: MuseAccount) {
-        loadedProxyKey.remove(account.id)
-        proxyAuthAttempts.remove(account.id)
         exitIpByAccount.remove(account.id)
+        discard(account.id)
+        if (effectiveProxy(account).isActive) AutoApproveService.stopForRouteChange(context)
         if (appliedProxyAccountId == account.id) {
             appliedProxyKey = null
             appliedProxySource = null
-            scope.launch { prepareProxyFor(account) }
         }
     }
 
@@ -574,31 +613,14 @@ class WebViewManager(
     fun onGlobalProxyChanged(accounts: List<MuseAccount>) {
         val affected = accounts.filter { it.proxy?.isActive != true }
         for (acc in affected) {
-            loadedProxyKey.remove(acc.id)
-            proxyAuthAttempts.remove(acc.id)
             exitIpByAccount.remove(acc.id)
-            // A hidden affected page must not keep fetching on the
-            // old route; it resumes (and reloads) on next open, or
-            // when the auto-approve watcher picks it as its batch.
-            if (acc.id != appliedProxyAccountId) {
-                try { webViews[acc.id]?.onPause() } catch (e: Exception) { }
-            }
+            discard(acc.id)
         }
-        val applied = affected.firstOrNull { it.id == appliedProxyAccountId }
-            ?: return
-        appliedProxyKey = null
-        appliedProxySource = null
-        scope.launch {
-            val view = webViews[applied.id]
-            if (prepareProxyFor(applied)) {
-                if (view != null && view.url != null) {
-                    loadedProxyKey[applied.id] = effectiveProxyKey(applied)
-                    view.stopLoading()
-                    view.reload()
-                }
-            } else {
-                view?.stopLoading()
-            }
+        if (accounts.any { effectiveProxy(it).let { e -> e.isActive || e.invalidGlobal } })
+            AutoApproveService.stopForRouteChange(context)
+        if (affected.any { it.id == appliedProxyAccountId }) {
+            appliedProxyKey = null
+            appliedProxySource = null
         }
     }
 
@@ -793,6 +815,7 @@ class WebViewManager(
     fun webView(account: MuseAccount): WebView {
         webViews[account.id]?.let { existing ->
             lastUsed[account.id] = System.currentTimeMillis()
+            if (proxyRouteReady(account.id)) return existing
             // The process-wide proxy may currently be another
             // account's. Switch it back (awaited) and, if this page
             // was loaded under a different route, reload it — its
@@ -801,9 +824,8 @@ class WebViewManager(
             scope.launch {
                 if (webViews[account.id] !== existing) return@launch
                 val key = effectiveProxyKey(account)
-                if (!prepareProxyFor(account)) {
-                    toastOnMain(proxyApplyFailedMessage(account))
-                    existing.stopLoading()
+                if (!prepareProxyFor(account) { webViews[account.id] === existing }) {
+                    if (webViews[account.id] === existing) discard(account.id)
                     return@launch
                 }
                 if (webViews[account.id] === existing &&
@@ -825,7 +847,7 @@ class WebViewManager(
         scope.launch {
             // Proxy first, awaited: the first request (sign-in
             // included) must already leave via this account's route.
-            val routeOk = prepareProxyFor(account)
+            val routeOk = prepareProxyFor(account) { webViews[account.id] === view }
             // Seed only cookies MISSING from the profile (a live, possibly
             // rotated session is never overwritten by the mirror), then load.
             val live = readProfileCookies(account.id, includeMirrorUrls = true)
@@ -837,10 +859,11 @@ class WebViewManager(
             if (webViews[account.id] === view) {
                 ready.add(account.id)
                 if (view.url == null) {
-                    if (routeOk) {
+                    if (routeOk && networkPermission(account) && appliedProxyKey == effectiveProxyKey(account) && !proxyTransitionUncertain) {
                         loadedProxyKey[account.id] = effectiveProxyKey(account)
                         view.loadUrl(account.homeUrl)
                     } else {
+                        discard(account.id)
                         toastOnMain(proxyApplyFailedMessage(account))
                     }
                 }
@@ -1619,11 +1642,34 @@ class WebViewManager(
 
     private fun evictIfNeeded(keep: String) {
         val protectedSet = protectedIds() + keep
-        while (webViews.size > MAX_CACHED) {
+        val lowRam = context.getSystemService(ActivityManager::class.java)?.isLowRamDevice == true
+        val budget = if (lowRam) 2 else MAX_CACHED
+        while (webViews.size > budget) {
             val victim = webViews.keys.filter { it !in protectedSet }
                 .minByOrNull { lastUsed[it] ?: 0L } ?: return
             discard(victim)
         }
+    }
+
+    /** Retain only active/protected views under memory pressure. */
+    fun trimStandby() {
+        val keep = protectedIds()
+        webViews.keys.toList().filter { it !in keep }.forEach(::discard)
+    }
+
+    fun shutdown() {
+        shuttingDown = true
+        close()
+    }
+
+    fun close() {
+        webViews.keys.toList().forEach(::discard)
+        activeProxyRelay?.stop()
+        activeProxyRelay = null
+        appliedProxyKey = null
+        appliedProxyAccountId = null
+        appliedProxySettings = null
+        appliedProxySource = null
     }
 
     /** Drops the WebView from memory; the profile (the login) is untouched. */
@@ -1934,7 +1980,7 @@ class WebViewManager(
             val username = settings?.username
             val attempts = (proxyAuthAttempts[accountId] ?: 0) + 1
             proxyAuthAttempts[accountId] = attempts
-            if (settings != null && settings.isActive &&
+            if (proxyRouteReady(accountId) && settings != null && settings.isActive &&
                 settings.type == ProxyType.HTTP &&
                 !username.isNullOrEmpty() &&
                 host != null && host.equals(settings.host, ignoreCase = true) &&
@@ -2161,7 +2207,7 @@ class QuotaService(
                 is String -> v.trim().trim('%').toDoubleOrNull()
                 else -> null
             } ?: return null
-            return if (n.isFinite()) n.roundToInt().coerceIn(0, 100) else null
+            return if (n.isFinite() && n in 0.0..100.0) n.roundToInt() else null
         }
         val planLabel = text("planLabel") ?: return null
         val now = System.currentTimeMillis()

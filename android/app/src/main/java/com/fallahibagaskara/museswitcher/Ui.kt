@@ -313,6 +313,113 @@ object L10n {
     )
 
     private val id: Map<String, String> = mapOf(
+        "Total quota unavailable" to "Total kuota belum tersedia",
+        "Total unavailable" to "Total belum tersedia",
+        "Total quota" to "Total kuota",
+        "Saved session" to "Sesi tersimpan",
+        "View all" to "Lihat semua",
+        "Show first cards" to "Tampilkan kartu awal",
+        "No accounts found" to "Tidak ada akun ditemukan",
+        "Current account" to "Akun saat ini",
+        "Preparing secure session…" to "Menyiapkan sesi…",
+        "Session not ready. Try again." to "Sesi belum siap. Coba lagi.",
+        "AI & Skills" to "AI & Skill",
+        "Skill Manager" to "Kelola Skill",
+        "Manage local instructions, scopes and active skills." to "Kelola instruksi lokal, cakupan, dan skill aktif.",
+        "Local instructions only. Enabled skills can be selected for a draft; they never run or send automatically." to "Hanya instruksi lokal. Skill aktif dapat dipilih untuk draf dan tidak dijalankan atau dikirim otomatis.",
+        "Create skill" to "Buat skill",
+        "Import .md" to "Impor .md",
+        "Copy existing group skills" to "Salin skill grup yang ada",
+        "Copy existing group skills?" to "Salin skill grup yang ada?",
+        "Copies old group snippets into the local library with their group scope. The originals are unchanged." to "Menyalin instruksi grup lama ke library lokal dengan cakupan grupnya. Instruksi asli tidak berubah.",
+        "Skills could not be saved." to "Skill tidak dapat disimpan.",
+        "Search skills" to "Cari skill",
+        "Inactive" to "Nonaktif",
+        "The skills file could not be read. It has not been overwritten." to "File skill tidak dapat dibaca dan tidak ditimpa.",
+        "No skills found" to "Tidak ada skill ditemukan",
+        "Enabled" to "Aktif",
+        "Target unavailable" to "Target tidak tersedia",
+        "Per account" to "Per akun",
+        "Group chat" to "Chat grup",
+        "Manual" to "Manual",
+        "Instructions (Markdown)" to "Instruksi (Markdown)",
+        "Scope" to "Cakupan",
+        "Choose target" to "Pilih target",
+        "No targets found" to "Tidak ada target ditemukan",
+        "Review the imported instructions. Imports are saved disabled; only name, description and Markdown are imported." to "Tinjau instruksi impor. Skill disimpan nonaktif; hanya nama, deskripsi, dan Markdown yang diimpor.",
+        "Export .md" to "Ekspor .md",
+        "Review imported skill" to "Tinjau skill impor",
+        "Edit skill" to "Edit skill",
+        "Enter a name, valid target and instructions (maximum 64 KB)." to "Isi nama, target yang valid, dan instruksi (maksimal 64 KB).",
+        "Duplicate skill name" to "Nama skill duplikat",
+        "Delete skill?" to "Hapus skill?",
+        "Skill could not be exported." to "Skill tidak dapat diekspor.",
+        "/ Skills" to "/ Skill",
+        "No eligible enabled skills" to "Tidak ada skill aktif yang sesuai",
+        "Add to draft" to "Tambahkan ke draf",
+        "Skill changed; select it again." to "Skill berubah; pilih kembali.",
+        "Draft is too large." to "Draf terlalu besar.",
+        "Local draft" to "Draf lokal",
+        "Review your draft before adding it to Muse. Nothing is sent automatically." to "Tinjau draf sebelum menambahkannya ke Muse. Tidak ada pengiriman otomatis.",
+        "Save draft" to "Simpan draf",
+        "Insert into Muse" to "Sisipkan ke Muse",
+        "Draft is empty or too large." to "Draf kosong atau terlalu besar.",
+        "Added to draft" to "Ditambahkan ke draf",
+        "Muse composer not supported. Your local draft is kept; you can copy it manually." to "Composer Muse belum didukung. Draf lokal dipertahankan; kamu bisa menyalinnya secara manual.",
+        "Invalid or oversized skill file." to "File skill tidak valid atau terlalu besar.",
+        "Skill exported." to "Skill diekspor.",
+        "Manual snippets shared with the group. To add a local library skill explicitly, use / Skills in the group composer." to "Instruksi manual bersama grup. Untuk menambahkan skill lokal secara eksplisit, gunakan / Skill pada composer grup.",
+        "Network & security" to "Jaringan & keamanan",
+        "No VPN profile" to "Belum ada profil VPN",
+        "Development build required" to "Memerlukan build pengembangan",
+        "VPN required — reconnect" to "VPN diperlukan — sambungkan ulang",
+        "Disconnected" to "Terputus",
+        "VPN permission required" to "Perlu izin VPN",
+        "Connecting" to "Menyambungkan",
+        "Waiting for VPN handshake" to "Menunggu handshake VPN",
+        "VPN handshake verified" to "Handshake VPN terverifikasi",
+        "Disconnecting" to "Memutus koneksi",
+        "VPN connection failed" to "Koneksi VPN gagal",
+        "Set up" to "Atur",
+        "Connect" to "Sambungkan",
+        "Disconnect" to "Putuskan",
+        "Reconnect" to "Sambung ulang",
+        "VPN settings" to "Pengaturan VPN",
+        "WireGuard · SwitchShelf only · Experimental" to "WireGuard · Khusus SwitchShelf · Eksperimental",
+        "Import a configuration from your own Proton VPN account. This client is not Proton's official app. Switching VPNs can replace another active Android VPN. DNS, IPv6 and kill switch are not yet device-verified." to "Impor konfigurasi dari akun Proton VPN sendiri. Klien ini bukan aplikasi resmi Proton. Mengganti VPN dapat menggantikan VPN Android lain yang aktif. DNS, IPv6, dan kill switch belum diuji pada perangkat.",
+        "VPN connection is available only in the isolated development APK until safety testing is complete." to "Koneksi VPN hanya tersedia pada APK pengembangan terpisah sampai pengujian keamanan selesai.",
+        "Allow normal networking" to "Izinkan jaringan normal",
+        "VPN profiles" to "Profil VPN",
+        "The location is the label you assign to your imported provider configuration, not a detected server location." to "Lokasi adalah label yang kamu berikan pada konfigurasi impor, bukan lokasi server hasil deteksi.",
+        "Selected profile" to "Profil terpilih",
+        "Saved profile" to "Profil tersimpan",
+        "Disconnect before changing profiles." to "Putuskan VPN sebelum mengganti profil.",
+        "Delete VPN profile?" to "Hapus profil VPN?",
+        "Import WireGuard .conf" to "Impor WireGuard .conf",
+        "Get Proton VPN configuration" to "Dapatkan konfigurasi Proton VPN",
+        "Connection policy" to "Kebijakan koneksi",
+        "Account pages are closed and new loads paused during an unverified tunnel. This is not an operating-system kill switch." to "Halaman akun ditutup dan pemuatan baru ditahan ketika tunnel belum terverifikasi. Ini bukan kill switch sistem operasi.",
+        "Auto connect when opening SwitchShelf" to "Sambung otomatis saat membuka SwitchShelf",
+        "Enable auto connect?" to "Aktifkan sambung otomatis?",
+        "SwitchShelf will try the selected VPN on startup if Android permission is already granted. Account loading pauses until handshake verification." to "SwitchShelf mencoba VPN terpilih saat startup jika izin Android sudah diberikan. Pemuatan akun ditahan sampai handshake terverifikasi.",
+        "Settings could not be saved." to "Pengaturan tidak dapat disimpan.",
+        "Kill switch: not verified. System always-on/lockdown, proxy + VPN and automatic reconnect after service loss are deferred to device testing." to "Kill switch belum terverifikasi. Always-on/lockdown sistem, proxy + VPN, serta sambung ulang otomatis setelah layanan berhenti menunggu uji perangkat.",
+        "Profile keys are encrypted on this device and excluded from SwitchShelf backups. Remove the original .conf file yourself if you no longer need it." to "Kunci profil dienkripsi pada perangkat dan tidak disertakan dalam backup SwitchShelf. Hapus sendiri file .conf asli jika tidak diperlukan.",
+        "Profile name or location" to "Nama profil atau lokasi",
+        "Use only a configuration you obtained from your trusted VPN provider. The private key is not shown." to "Gunakan hanya konfigurasi dari penyedia VPN tepercaya. Kunci privat tidak ditampilkan.",
+        "Could not securely save VPN profile." to "Profil VPN tidak dapat disimpan secara aman.",
+        "VPN not started" to "VPN tidak dimulai",
+        "Finish the group round and disable active proxies first. VPN plus proxy has not been verified." to "Selesaikan ronde grup dan nonaktifkan proxy terlebih dahulu. Kombinasi VPN dan proxy belum terverifikasi.",
+        "VPN permission unavailable." to "Izin VPN tidak tersedia.",
+        "Disconnect and allow normal networking?" to "Putuskan VPN dan izinkan jaringan normal?",
+        "New requests can use your normal IP again. Existing account pages will be closed." to "Request baru dapat menggunakan IP normal lagi. Halaman akun dibuka akan ditutup.",
+        "VPN must be verified before opening account pages." to "VPN harus terverifikasi sebelum membuka halaman akun.",
+        "VPN permission denied." to "Izin VPN ditolak.",
+        "Invalid or unsupported WireGuard configuration." to "Konfigurasi WireGuard tidak valid atau tidak didukung.",
+        "Background auto-approve is unavailable with VPN or configured proxies. Restart after clearing proxies." to "Auto-approve latar belakang tidak tersedia dengan VPN atau proxy aktif. Mulai ulang setelah menghapus proxy.",
+        "Disconnect VPN before checking for updates." to "Putuskan VPN sebelum memeriksa pembaruan.",
+        "Disconnect VPN before downloading updates." to "Putuskan VPN sebelum mengunduh pembaruan.",
+        "Disconnect VPN before changing proxies." to "Putuskan VPN sebelum mengubah proxy.",
         "Search messages" to "Cari pesan",
         "Health check" to "Cek kesehatan",
         "Could not return to this group's dedicated side chat, so nothing was sent — sending would have landed in the main chat. Open the account, warm up the page, then try again." to "Tidak bisa kembali ke side chat khusus grup ini, jadi tidak ada yang terkirim — kalau dikirim akan masuk ke chat utama. Buka akunnya, panaskan halamannya, lalu coba lagi.",
@@ -1106,31 +1213,21 @@ class Ui(val activity: Activity) {
 
     val dark: Boolean = Appearance.isDark(activity)
 
-    // iOS semantic colors, light / dark.
-    val bg = if (dark) Color.parseColor("#000000") else Color.parseColor("#F2F2F7")
-    val card = if (dark) Color.parseColor("#1C1C1E") else Color.WHITE
-    val text = if (dark) Color.WHITE else Color.BLACK
-    /** secondaryLabel: rgba(60,60,67,.6) light, rgba(235,235,245,.6) dark. */
-    val muted = if (dark) Color.argb(153, 235, 235, 245)
-        else Color.argb(153, 60, 60, 67)
-    /** separator: rgba(60,60,67,.29) light, rgba(84,84,88,.65) dark. */
-    val line = if (dark) Color.argb(166, 84, 84, 88)
-        else Color.argb(74, 60, 60, 67)
-    /** secondarySystemFill, for count pills and filled buttons. */
-    val fill = if (dark) Color.argb(82, 120, 120, 128)
-        else Color.argb(41, 120, 120, 128)
-    /** Quota track: Color.primary at 8% (iOS QuotaBar). */
-    val track = if (dark) Color.argb(20, 255, 255, 255)
-        else Color.argb(20, 0, 0, 0)
-    val accent = if (dark) Color.parseColor("#0A84FF") else Color.parseColor("#007AFF")
-    val danger = if (dark) Color.parseColor("#FF453A") else Color.parseColor("#FF3B30")
-    val warn = if (dark) Color.parseColor("#FF9F0A") else Color.parseColor("#FF9500")
-    val green = if (dark) Color.parseColor("#30D158") else Color.parseColor("#34C759")
-
-    // iOS AppTheme.heroGradient: SwiftUI .indigo -> .blue, top-leading to
-    // bottom-trailing. Used for the selected chip and the Monitor hero.
-    val heroStart = if (dark) Color.parseColor("#5E5CE6") else Color.parseColor("#5856D6")
-    val heroEnd = accent
+    // SwitchShelf semantic tokens: emerald / soft dark, not an OLED-black theme.
+    val bg = Color.parseColor(if (dark) "#293530" else "#F5F7F5")
+    val card = Color.parseColor(if (dark) "#3B4842" else "#FFFFFF")
+    val text = Color.parseColor(if (dark) "#F2F7F3" else "#142B24")
+    val muted = Color.parseColor(if (dark) "#CDDAD2" else "#53665C")
+    val line = Color.parseColor(if (dark) "#52635A" else "#DCE5DF")
+    val fill = Color.parseColor(if (dark) "#485950" else "#E8EEE9")
+    val track = Color.parseColor(if (dark) "#52635A" else "#DCE5DF")
+    val accent = Color.parseColor(if (dark) "#B2F1CB" else "#17654D")
+    val onAccent = Color.parseColor(if (dark) "#142B24" else "#FFFFFF")
+    val danger = Color.parseColor(if (dark) "#FFB4AB" else "#A62028")
+    val warn = Color.parseColor(if (dark) "#FFD18C" else "#865300")
+    val green = Color.parseColor(if (dark) "#B2F1CB" else "#17654D")
+    val heroStart = Color.parseColor(if (dark) "#2E624F" else "#174D3D")
+    val heroEnd = Color.parseColor(if (dark) "#38755B" else "#236B53")
     val indigo = heroStart
 
     /** Quota color by how much is LEFT (iOS AppTheme.quotaColor):
@@ -1259,12 +1356,12 @@ class Ui(val activity: Activity) {
             includeFontPadding = false
             minWidth = 0; minimumWidth = 0
             when {
-                primary -> { background = rounded(accent, 14); setTextColor(Color.WHITE) }
+                primary -> { background = rounded(accent, 14); setTextColor(onAccent) }
                 dangerBtn -> { background = rounded(fill, 14); setTextColor(danger) }
                 else -> { background = rounded(fill, 14); setTextColor(accent) }
             }
             setPadding(dp(16), dp(10), dp(16), dp(10))
-            minHeight = dp(44); minimumHeight = dp(44)
+            minHeight = dp(48); minimumHeight = dp(48)
             setOnClickListener { onClick() }
         }
 
