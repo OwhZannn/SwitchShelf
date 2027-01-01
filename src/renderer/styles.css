@@ -3856,3 +3856,71 @@ code {
 .mac-vpn-grid > div { padding:14px; border:1px solid var(--border); border-radius:10px; background:var(--panel-subtle); }
 .mac-vpn-grid .btn { margin: 4px 0; }
 .mac-vpn-shortcut { color: var(--text-muted); }
+
+/* macOS chrome: separate command row and navigation row. Keep this height
+   synchronized with MAC_TOP_BAR_HEIGHT in AppController.swift; native
+   account WebViews must start below both rows. Mini mode stays 44px. */
+:root[data-platform="darwin"] .topbar:not(.mini-topbar) {
+  --mac-topbar-h: 84px;
+  height: var(--mac-topbar-h);
+  min-height: var(--mac-topbar-h);
+  grid-template-columns: minmax(155px, 1fr) minmax(0, max-content);
+  grid-template-rows: 44px 39px;
+  grid-template-areas: "brand tools" "navigation navigation";
+  column-gap: 10px;
+  row-gap: 0;
+  overflow: hidden;
+}
+:root[data-platform="darwin"] .topbar:not(.mini-topbar) .topbar-left {
+  grid-area: brand;
+  overflow: hidden;
+}
+:root[data-platform="darwin"] .topbar:not(.mini-topbar) .topbar-right {
+  grid-area: tools;
+  min-width: 0;
+  overflow-x: auto;
+  overflow-y: hidden;
+  justify-content: safe flex-end;
+  scrollbar-width: thin;
+}
+:root[data-platform="darwin"] .topbar:not(.mini-topbar) .topbar-right > * {
+  flex: 0 0 auto;
+}
+:root[data-platform="darwin"] .topbar:not(.mini-topbar) .topbar-nav {
+  grid-area: navigation;
+  justify-self: center;
+  max-width: 100%;
+  min-width: 0;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: thin;
+}
+:root[data-platform="darwin"] .topbar:not(.mini-topbar) .nav-pill {
+  flex: 0 0 auto;
+  padding: 4px 11px;
+}
+:root[data-platform="darwin"] .topbar:not(.mini-topbar) .brand-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+:root[data-platform="darwin"] .topbar:not(.mini-topbar) .version-pill,
+:root[data-platform="darwin"] .topbar:not(.mini-topbar) .brand-mark { flex-shrink: 0; }
+:root[data-platform="darwin"] .mini-topbar {
+  grid-template-columns: minmax(0, 1fr) auto;
+}
+:root[data-platform="darwin"] .mac-vpn-grid > div {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+:root[data-platform="darwin"] .mac-vpn-grid .mac-vpn-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: auto;
+}
+:root[data-platform="darwin"] .mac-vpn-grid .mac-vpn-actions .btn {
+  margin: 0;
+  max-width: 100%;
+  white-space: normal;
+}

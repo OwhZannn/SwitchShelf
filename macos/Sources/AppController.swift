@@ -21,6 +21,7 @@ private func isSafeExternalHttpUrl(_ url: URL) -> Bool {
 
 private let SIDEBAR_WIDTH: CGFloat = 284
 private let TOP_BAR_HEIGHT: CGFloat = 44
+private let MAC_TOP_BAR_HEIGHT: CGFloat = 84 // synchronized with the two-row macOS renderer
 private let ACCOUNT_SUBBAR_HEIGHT: CGFloat = 78 // 44px main subbar + 34px quick-prompt bar
 private let SPLIT_HEADER_HEIGHT: CGFloat = 32
 private let SPLIT_DIVIDER_WIDTH: CGFloat = 6
@@ -1454,7 +1455,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
       store.accounts.first(where: { $0.id == id })?.isMuse
     } ?? true
     let subbarH: CGFloat = activeIsMuse ? ACCOUNT_SUBBAR_HEIGHT : (ACCOUNT_SUBBAR_HEIGHT - 34)
-    let topInset: CGFloat = miniMode ? TOP_BAR_HEIGHT : (TOP_BAR_HEIGHT + subbarH)
+    let topInset: CGFloat = miniMode ? TOP_BAR_HEIGHT : (MAC_TOP_BAR_HEIGHT + subbarH)
     let w = max(200, bounds.width - leftW)
     let h = max(200, bounds.height - topInset)
     // AppKit origin is bottom-left: y = 0, height = bounds.height - topInset
@@ -3994,6 +3995,31 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
       configuration.activates = true
       _ = try await NSWorkspace.shared.openApplication(at: url, configuration: configuration)
       return ["opened": true, "connectionVerified": false]
+
+    case "prepareExternalWireGuardConfig":
+      // Never read or copy the secret configuration. The native file picker
+      // selects a local regular .conf, Finder reveals it, and the official
+      // WireGuard app handles its own Import Tunnel(s) from File workflow.
+      guard let client = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.wireguard.macos")
+      else { throw AppError("Install the official WireGuard app first (see Setup guide)") }
+      let panel = NSOpenPanel()
+      panel.title = "Choose WireGuard configuration"
+      panel.message = "Select a trusted Proton WireGuard .conf. The official WireGuard app imports it."
+      panel.canChooseFiles = true
+      panel.canChooseDirectories = false
+      panel.allowsMultipleSelection = false
+      panel.allowedContentTypes = [.plainText] + [UTType(filenameExtension: "conf")].compactMap { $0 }
+      guard panel.runModal() == .OK, let selected = panel.url else { return ["selected": false, "opened": false, "connectionVerified": false] }
+      let info = try selected.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey])
+      guard selected.pathExtension.lowercased() == "conf",
+            info.isRegularFile == true, info.isSymbolicLink != true,
+            let size = info.fileSize, size > 0, size <= 64 * 1024
+      else { throw AppError("Select a local regular WireGuard .conf file (maximum 64 KiB)") }
+      NSWorkspace.shared.activateFileViewerSelecting([selected])
+      let configuration = NSWorkspace.OpenConfiguration()
+      configuration.activates = true
+      _ = try await NSWorkspace.shared.openApplication(at: client, configuration: configuration)
+      return ["selected": true, "opened": true, "connectionVerified": false]
 
     case "previewSkillPackage":
       guard !packagePreviewInFlight else { throw AppError("A package is already being checked") }

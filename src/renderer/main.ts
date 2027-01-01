@@ -1939,8 +1939,8 @@ function externalVpnPanel(): string {
     <div class="panel-card-head"><div><div class="panel-card-title">${ICO.shield} ${selText("Network · External VPN", "Jaringan · VPN eksternal")}</div>
     <div class="panel-card-desc">${selText("Use the official client. Connection is managed outside SwitchShelf.", "Gunakan klien resmi. Koneksi dikelola di luar SwitchShelf.")}</div></div>
     <span class="badge warn">${selText("Not verified", "Belum diverifikasi")}</span></div>
-    <div class="mac-vpn-grid"><div><strong>Proton VPN</strong><p class="hint-text">${selText("Recommended: use its own kill switch and connection controls.", "Rekomendasi: gunakan kill switch dan kontrol koneksi di aplikasi resminya.")}</p><button class="btn primary" data-mac-vpn="proton">Open Proton VPN</button> <button class="btn" data-open-url="https://protonvpn.com/download-macos">Download</button></div>
-    <div><strong>WireGuard</strong><p class="hint-text">${selText("Import a Proton .conf into the official WireGuard app and activate your tunnel.", "Impor .conf Proton ke aplikasi WireGuard resmi dan aktifkan tunnel.")}</p><button class="btn primary" data-mac-vpn="wireguard">Open WireGuard</button> <button class="btn" data-open-url="https://protonvpn.com/support/wireguard-manual-macos">Setup guide</button></div></div>
+    <div class="mac-vpn-grid"><div><strong>Proton VPN</strong><p class="hint-text">${selText("Recommended: use its own kill switch and connection controls.", "Rekomendasi: gunakan kill switch dan kontrol koneksi di aplikasi resminya.")}</p><div class="mac-vpn-actions"><button class="btn primary" data-mac-vpn="proton">${selText("Open Proton VPN","Buka Proton VPN")}</button><button class="btn" data-open-url="https://protonvpn.com/download-macos">${selText("Download","Unduh")}</button></div></div>
+    <div><strong>WireGuard · .conf</strong><p class="hint-text">${selText("Use a trusted Proton configuration, just like Android. Choose the file to reveal it in Finder and open WireGuard. Then use Import Tunnel(s) from File and Activate in WireGuard.", "Gunakan konfigurasi Proton tepercaya seperti Android. Pilih file agar Finder dan WireGuard terbuka. Lalu pilih Import Tunnel(s) from File dan Activate di WireGuard.")}</p><div class="mac-vpn-actions"><button class="btn primary" id="mac-vpn-choose-config">${ICO.upload} ${selText("Choose .conf","Pilih .conf")}</button><button class="btn" data-mac-vpn="wireguard">${selText("Open WireGuard","Buka WireGuard")}</button><button class="btn" data-open-url="https://protonvpn.com/support/wireguard-manual-macos">${selText("Setup guide","Panduan")}</button></div></div></div>
     <div class="hint-text">${selText("May route the whole Mac depending on the client's settings. SwitchShelf does not control or verify the tunnel, enforce a kill switch, or store VPN private keys. Account proxies remain separate; verify the actual route before sensitive use.", "Dapat merutekan seluruh Mac sesuai pengaturan klien. SwitchShelf tidak mengontrol atau memverifikasi tunnel, menjalankan kill switch, atau menyimpan private key VPN. Proxy akun tetap terpisah; verifikasi rute sebelum penggunaan sensitif.")}</div>
   </div>`;
 }
@@ -6785,6 +6785,13 @@ function bindEvents(): void {
     const provider = el.dataset.macVpn;
     if (provider !== "proton" && provider !== "wireguard") return;
     void runAction(() => api.openExternalVpnClient(provider), selText("Client opened — confirm connection in the VPN app", "Klien dibuka — konfirmasi koneksi di aplikasi VPN"));
+  });
+  document.getElementById("mac-vpn-choose-config")?.addEventListener("click", async () => {
+    const result = await runAction(() => api.prepareExternalWireGuardConfig());
+    if (result?.selected && result.opened) showToast(selText(
+      "Config revealed in Finder. In WireGuard, import that file and activate the tunnel.",
+      "Config ditampilkan di Finder. Pada WireGuard, impor file tersebut lalu aktifkan tunnel."
+    ));
   });
   document.getElementById("mac-skill-browse")?.addEventListener("click", () => void previewMacPackage());
   const drop = document.getElementById("mac-skill-drop");

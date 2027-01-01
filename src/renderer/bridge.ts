@@ -32,6 +32,7 @@ export interface SkillPackagePreview {
 
 export interface MuseDesktopApi {
   openExternalVpnClient: (provider: "proton" | "wireguard") => Promise<{ opened: boolean; connectionVerified: false }>;
+  prepareExternalWireGuardConfig: () => Promise<{ selected: boolean; opened: boolean; connectionVerified: false }>;
   previewSkillPackage: (filename?: string, base64?: string) => Promise<SkillPackagePreview | null>;
   cancelSkillPackage: (token: string) => Promise<{ cancelled: boolean }>;
   installSkillPackage: (token: string) => Promise<ManagerSnapshot>;
@@ -315,6 +316,7 @@ export function createNativeMuseApi(): MuseDesktopApi {
   return {
     getSnapshot: () => invoke("getSnapshot"),
     openExternalVpnClient: (provider) => invoke("openExternalVpnClient", provider),
+    prepareExternalWireGuardConfig: () => invoke("prepareExternalWireGuardConfig"),
     previewSkillPackage: (filename, base64) => filename && base64
       ? invoke("previewSkillPackage", filename, base64) : invoke("previewSkillPackage"),
     cancelSkillPackage: (token) => invoke("cancelSkillPackage", token),

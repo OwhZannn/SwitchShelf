@@ -25,6 +25,15 @@ jobs:
           npm ci
           npm run typecheck
           npm test
+      - name: Check toolbar layout in headless Chrome
+        run: |
+          chrome="/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+          if test -x "$chrome"; then
+            "$chrome" --headless --disable-gpu --no-sandbox --user-data-dir="$RUNNER_TEMP/toolbar-chrome" --dump-dom --window-size=2000,800 "file://$PWD/macos/tests/toolbar-layout.html" > "$RUNNER_TEMP/toolbar-layout.html"
+            grep 'data-result="PASS"' "$RUNNER_TEMP/toolbar-layout.html" || { cat "$RUNNER_TEMP/toolbar-layout.html"; exit 1; }
+          else
+            echo "::warning::Chrome unavailable; toolbar fixture not run"
+          fi
       - name: Test archive safety on macOS
         run: |
           python3 macos/tests/make_skill_archives.py "$RUNNER_TEMP/skill-fixtures"
