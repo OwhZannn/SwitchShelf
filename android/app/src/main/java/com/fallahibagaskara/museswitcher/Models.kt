@@ -225,7 +225,8 @@ data class AccountProxySettings(
     var username: String? = null,
     var passwordCipher: String? = null
 ) {
-    /** Switched on AND well-formed; malformed saved data = direct. */
+    /** Switched on AND well-formed. Switched on but malformed fails
+     *  closed (ProxyResolution), it never means direct. */
     val isActive: Boolean get() = enabled && validationError() == null
     val hasPassword: Boolean get() = !passwordCipher.isNullOrEmpty()
 
@@ -265,9 +266,12 @@ data class AccountProxySettings(
     companion object {
         fun fromJson(o: JSONObject): AccountProxySettings? {
             val host = o.optString("host")
-            if (host.isEmpty()) return null
+            val enabled = o.optBoolean("enabled")
+            // A switched-on proxy that lost its host stays, as invalid:
+            // dropping it here would silently make the account direct.
+            if (host.isEmpty() && !enabled) return null
             return AccountProxySettings(
-                enabled = o.optBoolean("enabled"),
+                enabled = enabled,
                 type = ProxyType.of(o.optString("type")),
                 host = host,
                 port = o.optInt("port"),
@@ -473,20 +477,29 @@ enum class ProxySource { ACCOUNT, GLOBAL }
 /**
  * The proxy an account actually uses: its own active proxy if set,
  * else the Settings global proxy if set, else none (direct).
- * [invalidGlobal] is a stored global proxy that no longer parses:
- * it must fail closed, never silently fall back to direct/real IP.
+ * [invalidGlobal] is a stored global proxy that no longer parses and
+ * [invalidAccount] a switched-on account proxy that does not validate:
+ * both must fail closed, never silently fall back to direct/real IP.
  */
 data class EffectiveProxy(
     val settings: AccountProxySettings? = null,
     val source: ProxySource? = null,
-    val invalidGlobal: Boolean = false
+    val invalidGlobal: Boolean = false,
+    val invalidAccount: Boolean = false
 ) {
     val isActive: Boolean get() = settings?.isActive == true
+
+    /** A proxy is wanted but unusable: load nothing, send nothing. */
+    val invalid: Boolean get() = invalidGlobal || invalidAccount
 
     /** Route identity for change detection / route grouping. */
     val key: String
         get() = settings?.effectiveKey
-            ?: if (invalidGlobal) "global-invalid" else "direct"
+            ?: when {
+                invalidAccount -> "account-invalid"
+                invalidGlobal -> "global-invalid"
+                else -> DIRECT
+            }
 
     val sourceLabel: String
         get() = if (source == ProxySource.GLOBAL) "Global proxy" else "Account proxy"
@@ -495,12 +508,19 @@ data class EffectiveProxy(
     fun badgeText(exitIp: String? = null): String {
         val current = settings
         return when {
+            invalidAccount ->
+                "Account proxy invalid \u2014 fix it in this account's proxy settings"
             invalidGlobal ->
                 "Global proxy invalid \u2014 fix or clear it in Settings"
             current == null -> "Direct (no proxy)"
             else -> current.badgeTextFor(source ?: ProxySource.ACCOUNT) +
                 (exitIp?.let { " \u00b7 Exit IP $it" } ?: "")
         }
+    }
+
+    companion object {
+        /** Route key of an account without any proxy. */
+        const val DIRECT = "direct"
     }
 }
 
@@ -511,8 +531,9 @@ object ProxyResolution {
         globalProxy: AccountProxySettings?,
         globalInvalid: Boolean = false
     ): EffectiveProxy {
-        accountProxy?.takeIf { it.isActive }?.let {
-            return EffectiveProxy(it, ProxySource.ACCOUNT)
+        accountProxy?.takeIf { it.enabled }?.let {
+            return if (it.isActive) EffectiveProxy(it, ProxySource.ACCOUNT)
+            else EffectiveProxy(null, ProxySource.ACCOUNT, invalidAccount = true)
         }
         if (globalInvalid) {
             return EffectiveProxy(null, ProxySource.GLOBAL, invalidGlobal = true)

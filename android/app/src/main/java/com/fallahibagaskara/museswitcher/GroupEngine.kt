@@ -47,6 +47,8 @@ class GroupEngine(
     val mountedWebViews = mutableListOf<WebView>()
     val progressByMessage = mutableMapOf<String, String>()
     var onMountChanged: (() -> Unit)? = null
+    /** The account page the user has open, if any. */
+    var onScreenAccountId: () -> String? = { null }
 
     private var batchId: String? = null
     private var batchGroupId: String? = null
@@ -291,6 +293,14 @@ class GroupEngine(
 
     private suspend fun alive(id: String) = isCurrent(id) && coroutineContext.isActive
 
+    private fun routeKey(accountId: String): String =
+        store.account(accountId)?.let { webViews.effectiveProxyKey(it) }
+            ?: EffectiveProxy.DIRECT
+
+    /** True when every active turn is on [accountId]'s route. */
+    fun sharesRoute(accountId: String): Boolean =
+        activeAccountIds.all { routeKey(it) == routeKey(accountId) }
+
     /**
      * Permit = a free wave slot AND the account free AND the proxy
      * route compatible. Android's ProxyController is process-wide
@@ -299,19 +309,17 @@ class GroupEngine(
      * whose account's proxy differs from every active turn's waits
      * (visibly Queued) until the wave drains, then the route is
      * switched for it alone — serialised, never leaked through
-     * another account's proxy. Polling on the main dispatcher keeps
+     * another account's proxy. An account page the user has open on
+     * another route also makes the turn wait, because switching would
+     * close that page under the user. Polling on the main dispatcher keeps
      * this single-threaded and race-free; 150 ms is far below any
      * turn's timescale.
      */
     private suspend fun acquirePermit(id: String, accountId: String): Boolean {
         while (true) {
             if (!alive(id)) return false
-            val account = store.account(accountId)
-            val myKey = account?.let { webViews.effectiveProxyKey(it) } ?: "direct"
-            val routeCompatible = activeAccountIds.all { activeId ->
-                val active = store.account(activeId)
-                (active?.let { webViews.effectiveProxyKey(it) } ?: "direct") == myKey
-            }
+            val routeCompatible = sharesRoute(accountId) &&
+                onScreenAccountId().let { it == null || routeKey(it) == routeKey(accountId) }
             if (activeAccountIds.size < MAX_CONCURRENT &&
                 accountId !in activeAccountIds && routeCompatible
             ) {
@@ -652,7 +660,10 @@ class GroupEngine(
         // guaranteed no turn with a different route is active.
         if (!webViews.prepareProxyFor(account)) {
             return fail(GroupChatStatus.FAILED,
-                if (webViews.effectiveProxy(account).invalidGlobal) {
+                if (webViews.effectiveProxy(account).invalidAccount) {
+                    "This account's own proxy is switched on but invalid, so nothing was sent " +
+                        "instead of using your real IP. Fix it or turn it off in the account's proxy settings."
+                } else if (webViews.effectiveProxy(account).invalidGlobal) {
                     "The global proxy in Settings is invalid, so nothing was sent " +
                         "instead of using your real IP. Fix or clear it in Settings."
                 } else {

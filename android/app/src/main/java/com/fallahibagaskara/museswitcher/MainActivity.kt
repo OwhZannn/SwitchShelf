@@ -230,6 +230,7 @@ class MainActivity : Activity() {
         webViews.quota = QuotaService(store, scope) { refreshSoft() }
         engine = GroupEngine(store, webViews, scope) { refreshSoft() }
         engine.onMountChanged = { syncWebLayer() }
+        engine.onScreenAccountId = { (screen as? Screen.Account)?.id }
         webViews.protectedIds = {
             val ids = mutableSetOf<String>()
             (screen as? Screen.Account)?.let { ids.add(it.id) }
@@ -246,6 +247,12 @@ class MainActivity : Activity() {
             if ((screen as? Screen.Account)?.id == id) {
                 toast("That account's page was reclaimed by Android. Reopening it…")
                 show(Screen.Account(id))
+            }
+        }
+        webViews.onRouteClosed = { id ->
+            if ((screen as? Screen.Account)?.id == id && webViews.existing(id) == null) {
+                toast("The page was closed because the app's proxy route changed. Open the account again.")
+                show(Screen.Dashboard)
             }
         }
         webViews.fileChooserHandler = { callback, params -> openWebFileChooser(callback, params) }
@@ -391,6 +398,8 @@ class MainActivity : Activity() {
         updateReceiver = null
         updateReceiverRegistered = false
         scope.cancel()
+        // Pages left alive would keep using whatever route comes next.
+        if (::webViews.isInitialized) webViews.shutdown()
         super.onDestroy()
     }
 
@@ -482,9 +491,9 @@ class MainActivity : Activity() {
         // same-route accounts open normally.
         if (s is Screen.Account && ::engine.isInitialized && engine.isRunning) {
             val acc = store.account(s.id)
-            val applied = webViews.appliedProxyKey()
-            if (acc != null && applied != null &&
-                webViews.effectiveProxyKey(acc) != applied
+            // An unknown route (null) is one being switched right now.
+            if (acc != null && (!engine.sharesRoute(acc.id) ||
+                webViews.effectiveProxyKey(acc) != webViews.appliedProxyKey())
             ) {
                 alert("Group round running",
                     "A group chat round is running through a different proxy route. " +
@@ -595,12 +604,14 @@ class MainActivity : Activity() {
         } else {
             val first = batch.firstOrNull() ?: return
             scope.launch {
-                if (webViews.prepareProxyFor(first)) {
-                    // Still the wanted batch and still no account open?
-                    if (aaWatchedIds == batchIds && screen !is Screen.Account) {
-                        batch.forEach { webViews.webView(it) }
-                        syncWebLayer()
-                    }
+                // Still the wanted batch and still no account open? Asked
+                // again before switching: a switch closes other pages.
+                val stillWanted = {
+                    aaWatchedIds == batchIds && screen !is Screen.Account && !engine.isRunning
+                }
+                if (webViews.prepareProxyFor(first, stillWanted) && stillWanted()) {
+                    batch.forEach { webViews.webView(it) }
+                    syncWebLayer()
                 }
             }
         }
@@ -756,6 +767,7 @@ class MainActivity : Activity() {
         val eff = effectiveProxy(acc)
         val settings = eff.settings
         return when {
+            eff.invalidAccount -> " \u00b7 account proxy invalid"
             eff.invalidGlobal -> " \u00b7 global proxy invalid"
             settings == null -> " \u00b7 direct"
             eff.source == ProxySource.GLOBAL ->
@@ -769,7 +781,7 @@ class MainActivity : Activity() {
      *  always shown (Muse, ChatGPT, Custom, …); auto-approve only
      *  exists for Muse; the proxy capsule names its source
      *  (ACCOUNT vs GLOBAL) and only shows while a proxy is in
-     *  effect (or the stored global proxy is invalid). */
+     *  effect (or the wanted proxy is invalid). */
     private fun accountBadges(acc: MuseAccount, onDark: Boolean = false): View {
         val row = ui.row()
         row.addView(ui.accountBadge(
@@ -781,7 +793,10 @@ class MainActivity : Activity() {
                 ui.warn, onDark), ui.lp(ui.wrap, start = 6))
         }
         val eff = effectiveProxy(acc)
-        if (eff.invalidGlobal) {
+        if (eff.invalidAccount) {
+            row.addView(ui.accountBadge("◎ ACCOUNT PROXY ✕", ui.danger, onDark),
+                ui.lp(ui.wrap, start = 6))
+        } else if (eff.invalidGlobal) {
             row.addView(ui.accountBadge("◎ GLOBAL PROXY ✕", ui.danger, onDark),
                 ui.lp(ui.wrap, start = 6))
         } else if (eff.isActive) {
@@ -2512,16 +2527,17 @@ class MainActivity : Activity() {
             "One proxy for every account that has no proxy of its own. " +
                 "An account's own proxy always wins; with no global proxy, " +
                 "blank accounts stay direct. Saving applies immediately \u2014 " +
-                "open accounts without their own proxy reload through it " +
-                "(login kept), accounts with their own proxy are untouched. " +
+                "open pages of accounts without their own proxy are closed and " +
+                "load through it next time (login kept, unsent drafts are not), " +
+                "accounts with their own proxy are untouched. " +
                 "A dead global proxy fails closed instead of silently using " +
                 "your real IP. Stored on this phone only: never included " +
                 "in backups or exports.", 13f))
         inner.addView(ui.spacer(10))
         val saved = GlobalProxyStore.settings(this)
         val invalid = GlobalProxyStore.hasInvalidStored(this)
-        val useIt = store.accounts.count { it.proxy?.isActive != true }
-        val keepOwn = store.accounts.count { it.proxy?.isActive == true }
+        val useIt = store.accounts.count { it.proxy?.enabled != true }
+        val keepOwn = store.accounts.count { it.proxy?.enabled == true }
         inner.addView(ui.label(
             when {
                 invalid -> "Saved global proxy is invalid \u2014 fix or clear it. " +
@@ -2585,7 +2601,7 @@ class MainActivity : Activity() {
                 val exitIp = webViews.checkExitIp(target, password)
                 if (exitIp != null && testingSaved) {
                     store.accounts
-                        .filter { it.proxy?.isActive != true }
+                        .filter { it.proxy?.enabled != true }
                         .forEach { webViews.rememberExitIp(it, exitIp) }
                 }
                 setMsg("Global proxy \u00b7 ${target.maskedLabel} \u00b7 $result" +
@@ -2632,8 +2648,8 @@ class MainActivity : Activity() {
             webViews.onGlobalProxyChanged(store.accounts)
             globalProxyMessage =
                 "Global proxy saved \u2014 accounts without their own proxy " +
-                    "now use it; the open one reloads through it. Use Test " +
-                    "or Check IP to verify the exit IP."
+                    "now use it; their open pages were closed and load " +
+                    "through it next time. Use Test or Check IP to verify the exit IP."
             toast(globalProxyMessage!!)
             show(Screen.Settings)
         }
@@ -3497,17 +3513,13 @@ class MainActivity : Activity() {
             if (acc.isMuse) {
                 // Make sure this account's route is the applied one
                 // before its page fetches quota through it.
-                scope.launch {
-                    if (webViews.prepareProxyFor(acc)) {
-                        webViews.quota.refresh(acc.id, view, force = true)
-                    }
-                }
+                webViews.onRoute(acc) { webViews.quota.refresh(acc.id, it, force = true) }
                 toast("Checking quota…")
             } else {
-                view.reload()
+                webViews.onRoute(acc) { it.reload() }
             }
         }, ui.lp(ui.wrap, end = 8))
-        bar.addView(ui.button("⌂") { view.loadUrl(acc.homeUrl) }, ui.lp(ui.wrap))
+        bar.addView(ui.button("⌂") { webViews.onRoute(acc) { it.loadUrl(acc.homeUrl) } }, ui.lp(ui.wrap))
 
         val col = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -3828,7 +3840,7 @@ class MainActivity : Activity() {
             nameCol.addView(ui.label("  ${acc.name}", 16f, ui.text, true, translate = false))
             nameCol.addView(accountBadges(acc), ui.lp(ui.wrap, start = 6, top = 3))
             val manageEff = effectiveProxy(acc)
-            if (manageEff.isActive || manageEff.invalidGlobal) {
+            if (manageEff.isActive || manageEff.invalid) {
                 nameCol.addView(ui.badge(proxyBadgeLine(acc), manageEff.isActive),
                     ui.lp(ui.wrap, start = 6, top = 3))
             }
@@ -4033,8 +4045,8 @@ class MainActivity : Activity() {
         col.addView(ui.cardView(ui.mutedLabel(
             "Honest Android limit: Android applies one proxy to the whole app at a time, " +
                 "not per account profile. This app switches it to the account in use " +
-                "before that account loads or sends, reloads a page that was loaded " +
-                "under another route, and runs group turns with different proxies one " +
+                "before that account loads or sends, closes pages that were loaded " +
+                "under another route (unsent drafts in them are lost), and runs group turns with different proxies one " +
                 "at a time so no account ever sends through another's proxy. On iPhone " +
                 "and desktop each account truly has its own.", 13f)))
         col.addView(ui.spacer(14))
@@ -4333,8 +4345,8 @@ class MainActivity : Activity() {
         }
         col.addView(ui.spacer(10))
         col.addView(ui.mutedLabel(
-            "Saving reloads this account's page next time you open it, so the new route " +
-                "applies to everything. The login itself is kept.", 12f))
+            "Saving closes this account's open page; it loads through the new route next " +
+                "time you open it. The login itself is kept.", 12f))
 
         val page = ui.column(col)
         page.setPadding(ui.dp(16), ui.dp(8), ui.dp(16), ui.dp(32))

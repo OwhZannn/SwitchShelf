@@ -87,4 +87,6 @@ dependencies {
     // engine. Nothing else.
     implementation("androidx.webkit:webkit:1.12.0")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
+    // Unit tests only, never in the APK.
+    testImplementation("junit:junit:4.13.2")
 }

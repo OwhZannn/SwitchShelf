@@ -84,7 +84,8 @@ Interface languages: **English and Bahasa Indonesia only**.
   for every account that has no proxy of its own. An account's own proxy
   always wins; with no global proxy, blank accounts stay direct / follow
   the system as before. Saving applies immediately — open accounts without
-  their own proxy reload through it, own-proxy accounts are untouched — and
+  their own proxy reload through it (on Android their pages are closed and
+  load through it next time), own-proxy accounts are untouched — and
   a dead/invalid global proxy fails closed with an error badge instead of
   silently using your real IP. Badges, health check, and Check IP label the
   source ("Global proxy" vs "Account proxy") with the verified exit IP.

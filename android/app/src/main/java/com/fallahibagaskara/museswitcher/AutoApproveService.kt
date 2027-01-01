@@ -17,6 +17,11 @@ import android.webkit.WebViewClient
 import androidx.webkit.ProfileStore
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
 import org.json.JSONArray
 
 /**
@@ -40,9 +45,12 @@ import org.json.JSONArray
  * proxy, or the Settings global proxy when they have none of their
  * own: Android's proxy is app-wide and this service must never
  * fetch an account's page direct, bypassing its proxy with its
- * cookies attached.
+ * cookies attached. For the same reason its pages exist only while
+ * the process route ([ProxyRoute]) is direct: they are closed when the
+ * app switches to a proxy, and watching stays paused (the notification
+ * says so) while the app has a page open that uses one.
  */
-class AutoApproveService : Service() {
+class AutoApproveService : Service(), RoutePages {
 
     private val handler = Handler(Looper.getMainLooper())
     private val views = linkedMapOf<String, WebView>()
@@ -50,6 +58,7 @@ class AutoApproveService : Service() {
     private var ticking = false
     private var rotation = 0
     private var tickCount = 0
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
 
     companion object {
         const val ACTION_START = "com.fallahibagaskara.switchshelf.AA_START"
@@ -116,6 +125,7 @@ class AutoApproveService : Service() {
         super.onCreate()
         L10n.init(this) // notification wording follows the app language
         store = AppStore(this)
+        ProxyRoute.register(this)
         val nm = getSystemService(NotificationManager::class.java)
         if (Build.VERSION.SDK_INT >= 26) {
             nm.createNotificationChannel(NotificationChannel(
@@ -137,7 +147,7 @@ class AutoApproveService : Service() {
             stopSelf()
             return START_NOT_STICKY
         }
-        startForegroundCompat(notification(accounts.map { it.name }))
+        startForegroundCompat(notification(watchingText(emptyList())))
         running = true
         syncViews(accounts)
         startTicking()
@@ -155,11 +165,26 @@ class AutoApproveService : Service() {
     override fun onDestroy() {
         running = false
         handler.removeCallbacksAndMessages(null)
-        views.values.forEach { v ->
-            try { v.stopLoading(); v.destroy() } catch (e: Exception) { }
-        }
-        views.clear()
+        scope.cancel()
+        ProxyRoute.unregister(this)
+        closeAccounts(views.keys.toSet())
         super.onDestroy()
+    }
+
+    /** Every page here belongs to a direct account (eligibleAccounts). */
+    override fun wantedRoutes(): Set<String> =
+        if (views.isEmpty()) emptySet() else setOf(EffectiveProxy.DIRECT)
+
+    override fun closeOffRoute(key: String?) {
+        if (key != EffectiveProxy.DIRECT) closeAccounts(views.keys.toSet())
+    }
+
+    override fun closeAccounts(accountIds: Set<String>) {
+        for (id in accountIds) {
+            views.remove(id)?.let { v ->
+                try { v.stopLoading(); v.destroy() } catch (e: Exception) { }
+            }
+        }
     }
 
     private fun shutdown() {
@@ -173,11 +198,11 @@ class AutoApproveService : Service() {
         // Muse-only feature, and effectively-proxied accounts are
         // skipped (above): own proxy wins, else the global proxy,
         // and an invalid stored global proxy also skips (fail
-        // closed, never fetch direct).
+        // closed, never fetch direct); so does an invalid own proxy.
         store.accounts.filter {
             it.isMuse && it.autoApprove &&
                 GlobalProxyStore.effective(this, it).let { eff ->
-                    eff.settings == null && !eff.invalidGlobal
+                    eff.settings == null && !eff.invalid
                 }
         }
 
@@ -191,20 +216,44 @@ class AutoApproveService : Service() {
 
     private fun syncViews(accounts: List<MuseAccount>) {
         val wanted = accounts.map { it.id }.toSet()
-        val gone = views.keys.filter { it !in wanted }
-        for (id in gone) {
-            views.remove(id)?.let { v ->
-                try { v.stopLoading(); v.destroy() } catch (e: Exception) { }
+        closeAccounts(views.keys - wanted)
+        if (views.keys.containsAll(wanted)) {
+            notify(watchingText(accounts.map { it.name }))
+            return
+        }
+        scope.launch {
+            // Direct first, confirmed; but never by taking the route
+            // from a page the app has open on a proxy.
+            val direct = ProxyRoute.apply {
+                EffectiveProxy().takeIf {
+                    running && ProxyRoute.othersOnlyWantDirect(this@AutoApproveService)
+                }
             }
+            if (!running) return@launch
+            if (!direct || ProxyRoute.appliedKey != EffectiveProxy.DIRECT) {
+                notify(
+                    if (ProxyRoute.othersOnlyWantDirect(this@AutoApproveService)) {
+                        "Paused: the direct route could not be applied"
+                    } else "Paused: an open account page is using a proxy")
+                return@launch
+            }
+            // Read again: a proxy may have been saved while waiting.
+            store = AppStore(this@AutoApproveService)
+            val current = watchedAccounts()
+            for (acc in current) {
+                if (!views.containsKey(acc.id)) views[acc.id] = makeView(acc)
+            }
+            notify(watchingText(current.map { it.name }))
         }
-        for (acc in accounts) {
-            if (views.containsKey(acc.id)) continue
-            views[acc.id] = makeView(acc)
-        }
-        // Refresh notification text with current account names.
-        val nm = getSystemService(NotificationManager::class.java)
-        nm.notify(NOTIF_ID, notification(accounts.map { it.name }))
     }
+
+    private fun watchingText(names: List<String>): String =
+        if (names.isEmpty()) "Watching for approvals"
+        else "Watching: " + names.joinToString(", ")
+
+    private fun notify(text: String) =
+        getSystemService(NotificationManager::class.java)
+            .notify(NOTIF_ID, notification(text))
 
     @Suppress("SetJavaScriptEnabled")
     private fun makeView(account: MuseAccount): WebView {
@@ -313,7 +362,7 @@ class AutoApproveService : Service() {
         }
     }
 
-    private fun notification(names: List<String>): Notification {
+    private fun notification(text: String): Notification {
         val openIntent = PendingIntent.getActivity(
             this, 0,
             Intent(this, MainActivity::class.java)
@@ -325,8 +374,6 @@ class AutoApproveService : Service() {
             Intent(this, AutoApproveService::class.java).setAction(ACTION_STOP),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
-        val text = if (names.isEmpty()) "Watching for approvals"
-            else "Watching: " + names.joinToString(", ")
         val builder = if (Build.VERSION.SDK_INT >= 26) {
             Notification.Builder(this, CHANNEL_ID)
         } else {

@@ -460,6 +460,10 @@ object L10n {
         "No account page is open yet. Open an account once and its quota fills in." to
             "Belum ada halaman akun yang terbuka. Buka akun sekali dan kuotanya akan terisi.",
         "Watching for approvals" to "Memantau persetujuan",
+        "Paused: an open account page is using a proxy" to
+            "Dijeda: ada halaman akun terbuka yang memakai proxy",
+        "Paused: the direct route could not be applied" to
+            "Dijeda: rute langsung tidak bisa diterapkan",
         "SwitchShelf — auto-approve active" to "SwitchShelf — auto-approve aktif",
         "Keeps auto-approve running in the background" to
             "Menjaga auto-approve tetap berjalan di latar belakang",
@@ -570,8 +574,8 @@ object L10n {
         // ---- Proxy screen ----
         "Only this account uses this proxy — sign-in, chats, quota, downloads and group chats included. If the proxy is down, this account will not load instead of silently using your real IP." to
             "Hanya akun ini yang memakai proxy ini — termasuk masuk, chat, kuota, unduhan, dan chat grup. Kalau proxynya mati, akun ini tidak akan dimuat, bukan diam-diam memakai IP aslimu.",
-        "Honest Android limit: Android applies one proxy to the whole app at a time, not per account profile. This app switches it to the account in use before that account loads or sends, reloads a page that was loaded under another route, and runs group turns with different proxies one at a time so no account ever sends through another's proxy. On iPhone and desktop each account truly has its own." to
-            "Limit Android yang jujur: Android menerapkan satu proxy untuk seluruh aplikasi sekaligus, bukan per profil akun. Aplikasi ini menggantinya ke akun yang sedang dipakai sebelum akun itu dimuat atau mengirim, memuat ulang halaman yang dimuat lewat rute lain, dan menjalankan giliran grup dengan proxy berbeda satu per satu agar tidak ada akun yang mengirim lewat proxy akun lain. Di iPhone dan desktop tiap akun benar-benar punya sendiri.",
+        "Honest Android limit: Android applies one proxy to the whole app at a time, not per account profile. This app switches it to the account in use before that account loads or sends, closes pages that were loaded under another route (unsent drafts in them are lost), and runs group turns with different proxies one at a time so no account ever sends through another's proxy. On iPhone and desktop each account truly has its own." to
+            "Limit Android yang jujur: Android menerapkan satu proxy untuk seluruh aplikasi sekaligus, bukan per profil akun. Aplikasi ini menggantinya ke akun yang sedang dipakai sebelum akun itu dimuat atau mengirim, menutup halaman yang dimuat lewat rute lain (draf belum terkirim di dalamnya hilang), dan menjalankan giliran grup dengan proxy berbeda satu per satu agar tidak ada akun yang mengirim lewat proxy akun lain. Di iPhone dan desktop tiap akun benar-benar punya sendiri.",
         "Use a dedicated proxy for this account" to "Pakai proxy khusus untuk akun ini",
         "Android note: HTTP and SOCKS5 proxies with a username/password are bridged through a local loopback relay inside the app, so both work per account. The proxy applies to the account in use and switches when you switch accounts." to
             "Catatan Android: proxy HTTP dan SOCKS5 dengan username/password dijembatani lewat relay loopback lokal di dalam aplikasi, jadi keduanya bisa per akun. Proxy berlaku untuk akun yang sedang dipakai dan berganti saat kamu pindah akun.",
@@ -620,8 +624,8 @@ object L10n {
         "Remove this account's proxy?" to "Hapus proxy akun ini?",
         "The saved password is deleted too, and the account goes back to your normal connection." to
             "Password tersimpan juga dihapus, dan akun kembali ke koneksi biasamu.",
-        "Saving reloads this account's page next time you open it, so the new route applies to everything. The login itself is kept." to
-            "Menyimpan akan memuat ulang halaman akun ini saat berikutnya kamu buka, jadi rute baru berlaku untuk semuanya. Loginnya sendiri tetap dipertahankan.",
+        "Saving closes this account's open page; it loads through the new route next time you open it. The login itself is kept." to
+            "Menyimpan akan menutup halaman akun ini yang sedang terbuka; halaman dimuat lewat rute baru saat berikutnya kamu buka. Loginnya sendiri tetap dipertahankan.",
 
         // ---- Global proxy (Settings) ----
         "Global proxy" to "Proxy global",
@@ -633,10 +637,22 @@ object L10n {
             "Proxy global tidak valid — perbaiki atau hapus di Pengaturan",
         " · global proxy invalid" to " · proxy global tidak valid",
         " · direct" to " · langsung",
+        "◎ ACCOUNT PROXY ✕" to "◎ PROXY AKUN ✕",
+        " · account proxy invalid" to " · proxy akun tidak valid",
+        "Account proxy invalid — fix it in this account's proxy settings" to
+            "Proxy akun tidak valid — perbaiki di pengaturan proxy akun ini",
+        "This account's own proxy is switched on but invalid, so this account was not loaded instead of using your real IP. Fix it or turn it off in the account's proxy settings." to
+            "Proxy akun ini menyala tapi tidak valid, jadi akun ini tidak dimuat, bukan memakai IP aslimu. Perbaiki atau matikan di pengaturan proxy akun.",
+        "This account's own proxy is switched on but invalid, so nothing was sent instead of using your real IP. Fix it or turn it off in the account's proxy settings." to
+            "Proxy akun ini menyala tapi tidak valid, jadi tidak ada yang dikirim, bukan memakai IP aslimu. Perbaiki atau matikan di pengaturan proxy akun.",
+        "Download failed: this account's own proxy is invalid. Fix it in the account's proxy settings first." to
+            "Unduhan gagal: proxy akun ini tidak valid. Perbaiki dulu di pengaturan proxy akun.",
+        "The page was closed because the app's proxy route changed. Open the account again." to
+            "Halaman ditutup karena rute proxy aplikasi berubah. Buka lagi akunnya.",
         "Test" to "Tes",
         "Check IP" to "Cek IP",
-        "One proxy for every account that has no proxy of its own. An account's own proxy always wins; with no global proxy, blank accounts stay direct. Saving applies immediately — open accounts without their own proxy reload through it (login kept), accounts with their own proxy are untouched. A dead global proxy fails closed instead of silently using your real IP. Stored on this phone only: never included in backups or exports." to
-            "Satu proxy untuk semua akun yang tidak punya proxy sendiri. Proxy akun sendiri selalu menang; tanpa proxy global, akun kosong tetap langsung. Simpan langsung berlaku — akun terbuka tanpa proxy sendiri dimuat ulang lewat proxy ini (login tetap), akun dengan proxy sendiri tidak disentuh. Proxy global yang mati gagal tertutup, bukan diam-diam memakai IP aslimu. Tersimpan hanya di HP ini: tidak pernah masuk backup atau ekspor.",
+        "One proxy for every account that has no proxy of its own. An account's own proxy always wins; with no global proxy, blank accounts stay direct. Saving applies immediately — open pages of accounts without their own proxy are closed and load through it next time (login kept, unsent drafts are not), accounts with their own proxy are untouched. A dead global proxy fails closed instead of silently using your real IP. Stored on this phone only: never included in backups or exports." to
+            "Satu proxy untuk semua akun yang tidak punya proxy sendiri. Proxy akun sendiri selalu menang; tanpa proxy global, akun kosong tetap langsung. Simpan langsung berlaku — halaman terbuka milik akun tanpa proxy sendiri ditutup dan dimuat lewat proxy ini saat berikutnya dibuka (login tetap, draf belum terkirim hilang), akun dengan proxy sendiri tidak disentuh. Proxy global yang mati gagal tertutup, bukan diam-diam memakai IP aslimu. Tersimpan hanya di HP ini: tidak pernah masuk backup atau ekspor.",
         "Saved global proxy is invalid — fix or clear it. Accounts without their own proxy will not load instead of using your real IP." to
             "Proxy global tersimpan tidak valid — perbaiki atau hapus. Akun tanpa proxy sendiri tidak akan dimuat, bukan memakai IP aslimu.",
         "Not set — accounts without their own proxy are direct." to
@@ -649,8 +665,8 @@ object L10n {
             "Tidak ada yang diketik — proxy global tersimpan tidak berubah. Pakai Hapus untuk menghapusnya.",
         "Use protocol://user:pass@host:port (protocol is http or socks5), host:port, or host:port:user:pass. Nothing was saved; the previous global proxy is unchanged." to
             "Pakai protocol://user:pass@host:port (protokolnya http atau socks5), host:port, atau host:port:user:pass. Tidak ada yang disimpan; proxy global sebelumnya tidak berubah.",
-        "Global proxy saved — accounts without their own proxy now use it; the open one reloads through it. Use Test or Check IP to verify the exit IP." to
-            "Proxy global tersimpan — akun tanpa proxy sendiri sekarang memakainya; akun yang terbuka dimuat ulang lewat proxy ini. Pakai Tes atau Cek IP untuk memverifikasi IP keluar.",
+        "Global proxy saved — accounts without their own proxy now use it; their open pages were closed and load through it next time. Use Test or Check IP to verify the exit IP." to
+            "Proxy global tersimpan — akun tanpa proxy sendiri sekarang memakainya; halaman yang terbuka ditutup dan dimuat lewat proxy ini saat berikutnya dibuka. Pakai Tes atau Cek IP untuk memverifikasi IP keluar.",
         "Global proxy cleared — accounts without their own proxy are back to direct." to
             "Proxy global dihapus — akun tanpa proxy sendiri kembali langsung.",
         "Its own account proxy is off, so the global proxy applies." to

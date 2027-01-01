@@ -761,7 +761,7 @@ check("add account picker: presets + custom URL field",
       and "serviceId = serviceId, homeUrl = homeUrl" in main_kt)
 check("webview loads homeUrl, home button homeUrl",
       "view.loadUrl(account.homeUrl)" in _webviews_kt
-      and "view.loadUrl(acc.homeUrl)" in main_kt
+      and "webViews.onRoute(acc) { it.loadUrl(acc.homeUrl) }" in main_kt
       and "loadUrl(WebViewManager.MUSE_URL)" not in main_kt)
 check("navigation in-app = service host + auth hosts, exact-or-subdomain",
       "fun isInAppHost(account: MuseAccount?, host: String?)" in _webviews_kt

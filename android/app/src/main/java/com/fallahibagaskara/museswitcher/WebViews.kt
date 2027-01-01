@@ -40,7 +40,6 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
@@ -72,7 +71,7 @@ class WebViewManager(
     private val store: AppStore,
     val scripts: Scripts,
     private val scope: CoroutineScope
-) {
+) : RoutePages {
     companion object {
         const val MUSE_URL = "https://muse.ai/"
         // Same desktop UA as iOS, so services serve their desktop UI.
@@ -382,19 +381,11 @@ class WebViewManager(
     // androidx.webkit ProxyController is process-wide: its config is
     // "used by all WebViews in the app" and there is no per-profile
     // proxy API (Profile has cookies/storage, no network route). So
-    // the proxy that is applied is the proxy of the account currently
-    // in use, switched (and awaited) before that account loads or
-    // sends, and group turns with differing proxies are serialised
-    // by GroupEngine's permit. [appliedProxyKey] is the route the
-    // process is on right now (null = not applied yet this process,
-    // "direct" = override cleared); [loadedProxyKey] is the route
-    // each account's live page was loaded under, so a page loaded
-    // under another account's proxy is reloaded before use.
-    private var appliedProxyKey: String? = null
-    private var appliedProxyAccountId: String? = null
-    private var appliedProxySettings: AccountProxySettings? = null
-    private var appliedProxySource: ProxySource? = null
-    private var activeProxyRelay: LocalLoopbackProxyRelay? = null
+    // one route is applied at a time, by [ProxyRoute], shared with
+    // AutoApproveService: pages on another route are closed before it
+    // changes, and group turns with differing proxies are serialised
+    // by GroupEngine's permit. [loadedProxyKey] is the route each
+    // account's live page was loaded under; no entry = not loaded.
     private val loadedProxyKey = mutableMapOf<String, String>()
     private val proxyAuthAttempts = mutableMapOf<String, Int>()
     /** Last verified exit IP per account, with the route it was for. */
@@ -428,8 +419,13 @@ class WebViewManager(
     }
 
     /** Why [account]'s page was not loaded, naming the proxy source. */
-    fun proxyApplyFailedMessage(account: MuseAccount): String =
-        if (effectiveProxy(account).invalidGlobal) {
+    fun proxyApplyFailedMessage(account: MuseAccount): String {
+        val effective = effectiveProxy(account)
+        return if (effective.invalidAccount) {
+            "This account's own proxy is switched on but invalid, so this " +
+                "account was not loaded instead of using your real IP. " +
+                "Fix it or turn it off in the account's proxy settings."
+        } else if (effective.invalidGlobal) {
             "The global proxy in Settings is invalid, so this account was " +
                 "not loaded instead of using your real IP. Fix or clear " +
                 "it in Settings."
@@ -437,169 +433,91 @@ class WebViewManager(
             "This account's proxy could not be applied on this device, " +
                 "so its page was not loaded. Check the proxy settings."
         }
+    }
 
-    fun appliedProxyKey(): String? = appliedProxyKey
+    fun appliedProxyKey(): String? = ProxyRoute.appliedKey
+
+    /** An account's page was closed because the app's route changed. */
+    var onRouteClosed: ((String) -> Unit)? = null
+
+    init { ProxyRoute.register(this) }
+
+    override fun wantedRoutes(): Set<String> =
+        webViews.keys.mapNotNull { id ->
+            loadedProxyKey[id] ?: store.account(id)?.let { effectiveProxy(it) }
+                ?.takeIf { !it.invalid }?.key
+        }.toSet()
+
+    override fun closeOffRoute(key: String?) {
+        // onPause() does not stop a page's network or sockets, so a
+        // page on another route has to be closed, not just hidden.
+        for (id in loadedProxyKey.filterValues { it != key }.keys.toList()) {
+            discard(id)
+            Handler(Looper.getMainLooper()).post { onRouteClosed?.invoke(id) }
+        }
+    }
+
+    override fun closeAccounts(accountIds: Set<String>) =
+        accountIds.forEach { discard(it) }
+
+    /** The owning activity is going away: no page may outlive it. */
+    fun shutdown() {
+        ProxyRoute.unregister(this)
+        webViews.keys.toList().forEach { discard(it) }
+    }
 
     /** True when [accountId]'s live page was loaded under its own route. */
     fun proxyRouteReady(accountId: String): Boolean {
         val account = store.account(accountId) ?: return false
         val key = effectiveProxyKey(account)
-        return appliedProxyKey == key && loadedProxyKey[accountId] == key
+        return ProxyRoute.appliedKey == key && loadedProxyKey[accountId] == key
     }
 
     /**
-     * Applies [account]'s proxy (or clears the override for a direct
-     * account) and WAITS for ProxyController's listener, because the
-     * docs are explicit that connections are not guaranteed to use
-     * the new setting until it fires — loading before that is how a
-     * request leaks out on the previous account's proxy or direct.
-     * Returns false only when a wanted proxy could not be applied
-     * (unsupported WebView or timeout); callers must not load then.
-     * No fallback rule is ever added: a dead proxy fails the load
-     * instead of silently using the phone's real IP.
+     * Makes [account]'s route the applied one and waits until it is
+     * confirmed ([ProxyRoute]); pages on any other route are closed
+     * first. Returns false when the route could not be applied (invalid
+     * proxy, unsupported WebView, timeout) or when [stillWanted] says
+     * no once it is this caller's turn; callers must not load then.
      */
-    suspend fun prepareProxyFor(account: MuseAccount): Boolean {
+    suspend fun prepareProxyFor(
+        account: MuseAccount, stillWanted: () -> Boolean = { true }
+    ): Boolean = ProxyRoute.apply {
         val effective = effectiveProxy(account)
         if (effective.invalidGlobal) {
             // Fail closed: a stored-but-broken global proxy must
             // never silently become a direct load on the real IP.
             Log.d(NAV_TAG, "decision=global-proxy-invalid")
-            return false
+        } else if (effective.invalidAccount) {
+            Log.d(NAV_TAG, "decision=account-proxy-invalid")
         }
-        val settings = effective.settings
-        val key = effective.key
-        if (appliedProxyKey == key) {
-            appliedProxyAccountId = account.id
-            appliedProxySettings = settings
-            appliedProxySource = effective.source
-            return true
-        }
-        if (!proxySupported()) {
-            // Direct accounts still work; a wanted proxy honestly
-            // cannot be honoured on this WebView.
-            if (settings == null) {
-                appliedProxyKey = key
-                appliedProxyAccountId = account.id
-                appliedProxySettings = null
-                appliedProxySource = null
-                return true
-            }
-            Log.d(NAV_TAG, "decision=proxy-unsupported")
-            return false
-        }
-        val executor = Executor { runnable -> runnable.run() }
-        val applied = withTimeoutOrNull(5_000) {
-            suspendCancellableCoroutine<Boolean> { cont ->
-                val listener = Runnable { if (cont.isActive) cont.resume(true) }
-                try {
-                    if (settings == null) {
-                        activeProxyRelay?.stop(); activeProxyRelay = null
-                        ProxyController.getInstance().clearProxyOverride(executor, listener)
-                    } else {
-                        val password = ProxyPasswordCrypto.decrypt(settings.passwordCipher)
-                        val rule = if (!settings.username.isNullOrEmpty() || !password.isNullOrEmpty()) {
-                            activeProxyRelay?.stop()
-                            val relay = LocalLoopbackProxyRelay(
-                                RelayUpstream(settings.type.raw, settings.host, settings.port, settings.username, password)
-                            )
-                            relay.start()
-                            activeProxyRelay = relay
-                            "http://127.0.0.1:${relay.localPort}"
-                        } else {
-                            activeProxyRelay?.stop(); activeProxyRelay = null
-                            val host = if (settings.host.contains(':')) {
-                                "[${settings.host}]"
-                            } else settings.host
-                            "${settings.type.raw}://$host:${settings.port}"
-                        }
-                        val config = ProxyConfig.Builder()
-                            .addProxyRule(rule)
-                            .addBypassRule("127.0.0.1")
-                            .addBypassRule("localhost")
-                            .addBypassRule("<local>")
-                            .build()
-                        ProxyController.getInstance().setProxyOverride(config, executor, listener)
-                    }
-                } catch (e: Exception) {
-                    if (cont.isActive) cont.resume(false)
-                }
-            }
-        } ?: false
-        if (applied) {
-            appliedProxyKey = key
-            appliedProxyAccountId = account.id
-            appliedProxySettings = settings
-            appliedProxySource = effective.source
-            Log.d(NAV_TAG, "decision=proxy-applied type=${settings?.type?.raw ?: "direct"}" +
-                " source=${effective.source?.name?.lowercase(Locale.ROOT) ?: "direct"}")
-        } else {
-            Log.d(NAV_TAG, "decision=proxy-apply-failed")
-        }
-        return applied
+        effective.takeIf { stillWanted() }
     }
 
     /**
-     * After a proxy save: the account's live page (if any) was loaded
-     * under the old route, so forget its loaded key — the next open
-     * reloads it under the new one. If this account owns the applied
-     * route right now, re-apply immediately so background quota reads
-     * do not keep using the old proxy.
+     * After a proxy save: the account's live page (the background
+     * service's too) is on the old route, so it is closed and loads
+     * under the new one next time.
      */
     fun onProxySaved(account: MuseAccount) {
-        loadedProxyKey.remove(account.id)
-        proxyAuthAttempts.remove(account.id)
         exitIpByAccount.remove(account.id)
-        if (appliedProxyAccountId == account.id) {
-            appliedProxyKey = null
-            appliedProxySource = null
-            scope.launch { prepareProxyFor(account) }
-        }
+        ProxyRoute.onSettingsChanged(setOf(account.id))
     }
 
     /**
-     * After the Settings global proxy is saved/cleared: every
-     * account without its own active proxy is affected. Their
-     * loaded-route keys are forgotten so the next open/use reloads
-     * under the new route; accounts with their own proxy are
-     * untouched. If an affected account owns the applied route
-     * right now (the open one), the new route is applied
-     * immediately and its live page reloads under it — or stops
-     * loading when the new route cannot be applied, rather than
-     * keep fetching on the old/direct route. Other affected live
-     * pages reload on next open: Android has one process-wide
-     * route, so they cannot all be re-routed at once without
-     * switching the route under the account in use.
-     * Callers must not call this while a group round runs.
+     * After the Settings global proxy is saved/cleared: the live
+     * pages of every account without its own proxy are closed and load
+     * under the new route next time; accounts with their own proxy
+     * are untouched. Callers must not call this while a group round
+     * runs.
      */
     fun onGlobalProxyChanged(accounts: List<MuseAccount>) {
-        val affected = accounts.filter { it.proxy?.isActive != true }
+        val affected = accounts.filter { it.proxy?.enabled != true }
         for (acc in affected) {
             loadedProxyKey.remove(acc.id)
-            proxyAuthAttempts.remove(acc.id)
             exitIpByAccount.remove(acc.id)
-            // A hidden affected page must not keep fetching on the
-            // old route; it resumes (and reloads) on next open, or
-            // when the auto-approve watcher picks it as its batch.
-            if (acc.id != appliedProxyAccountId) {
-                try { webViews[acc.id]?.onPause() } catch (e: Exception) { }
-            }
         }
-        val applied = affected.firstOrNull { it.id == appliedProxyAccountId }
-            ?: return
-        appliedProxyKey = null
-        appliedProxySource = null
-        scope.launch {
-            val view = webViews[applied.id]
-            if (prepareProxyFor(applied)) {
-                if (view != null && view.url != null) {
-                    loadedProxyKey[applied.id] = effectiveProxyKey(applied)
-                    view.stopLoading()
-                    view.reload()
-                }
-            } else {
-                view?.stopLoading()
-            }
-        }
+        ProxyRoute.onSettingsChanged(affected.map { it.id }.toSet())
     }
 
     /**
@@ -791,62 +709,48 @@ class WebViewManager(
 
     @SuppressLint("SetJavaScriptEnabled")
     fun webView(account: MuseAccount): WebView {
-        webViews[account.id]?.let { existing ->
-            lastUsed[account.id] = System.currentTimeMillis()
-            // The process-wide proxy may currently be another
-            // account's. Switch it back (awaited) and, if this page
-            // was loaded under a different route, reload it — its
-            // existing connections/websocket belong to the old exit
-            // IP. Same route = no reload, switching stays instant.
-            scope.launch {
-                if (webViews[account.id] !== existing) return@launch
-                val key = effectiveProxyKey(account)
-                if (!prepareProxyFor(account)) {
-                    toastOnMain(proxyApplyFailedMessage(account))
-                    existing.stopLoading()
-                    return@launch
-                }
-                if (webViews[account.id] === existing &&
-                    loadedProxyKey[account.id] != key && existing.url != null
-                ) {
-                    loadedProxyKey[account.id] = key
-                    existing.stopLoading()
-                    existing.reload()
-                } else if (loadedProxyKey[account.id] == null) {
-                    loadedProxyKey[account.id] = key
-                }
-            }
-            return existing
-        }
-        val view = newAccountWebView(account.id)
+        val existing = webViews[account.id]
+        val view = existing ?: newAccountWebView(account.id)
         webViews[account.id] = view
         lastUsed[account.id] = System.currentTimeMillis()
-        evictIfNeeded(keep = account.id)
+        if (existing == null) evictIfNeeded(keep = account.id)
+        onRoute(account)
+        return view
+    }
+
+    /**
+     * Runs [action] on [account]'s live page once its own route is the
+     * applied one. A page that is not loaded yet (new, or refused
+     * earlier) loads its home instead. The only way a page starts
+     * loading: whoever closed or replaced the view meanwhile wins.
+     */
+    fun onRoute(account: MuseAccount, action: (WebView) -> Unit = { }) {
+        val view = webViews[account.id] ?: return
         scope.launch {
-            // Proxy first, awaited: the first request (sign-in
-            // included) must already leave via this account's route.
-            val routeOk = prepareProxyFor(account)
-            // Seed only cookies MISSING from the profile (a live, possibly
-            // rotated session is never overwritten by the mirror), then load.
-            val live = readProfileCookies(account.id, includeMirrorUrls = true)
-                .map { CookieLogic.cookieKey(it) }.toSet()
-            val missing = account.cookies.filter {
-                !CookieLogic.isExpired(it) && CookieLogic.cookieKey(it) !in live
-            }
-            if (missing.isNotEmpty()) importCookies(account.id, missing)
-            if (webViews[account.id] === view) {
-                ready.add(account.id)
-                if (view.url == null) {
-                    if (routeOk) {
-                        loadedProxyKey[account.id] = effectiveProxyKey(account)
-                        view.loadUrl(account.homeUrl)
-                    } else {
-                        toastOnMain(proxyApplyFailedMessage(account))
-                    }
+            if (account.id !in ready) {
+                // Seed only cookies MISSING from the profile (a live, possibly
+                // rotated session is never overwritten by the mirror), then
+                // load. Before the route, so nothing waits in between.
+                val live = readProfileCookies(account.id, includeMirrorUrls = true)
+                    .map { CookieLogic.cookieKey(it) }.toSet()
+                val missing = account.cookies.filter {
+                    !CookieLogic.isExpired(it) && CookieLogic.cookieKey(it) !in live
                 }
+                if (missing.isNotEmpty()) importCookies(account.id, missing)
+            }
+            val routeOk = prepareProxyFor(account) { webViews[account.id] === view }
+            if (webViews[account.id] !== view) return@launch
+            ready.add(account.id)
+            val key = effectiveProxyKey(account)
+            if (!routeOk || ProxyRoute.appliedKey != key) {
+                toastOnMain(proxyApplyFailedMessage(account))
+            } else if (loadedProxyKey[account.id] == null) {
+                loadedProxyKey[account.id] = key
+                view.loadUrl(account.homeUrl)
+            } else {
+                action(view)
             }
         }
-        return view
     }
 
     /**
@@ -1047,6 +951,11 @@ class WebViewManager(
             else -> Environment.DIRECTORY_DOWNLOADS to fileName
         }
         val effective = store.account(accountId)?.let { effectiveProxy(it) }
+        if (effective?.invalidAccount == true) {
+            toast("Download failed: this account's own proxy is invalid. " +
+                "Fix it in the account's proxy settings first.")
+            return
+        }
         if (effective?.invalidGlobal == true) {
             // Fail closed: never hand this to DownloadManager direct.
             toast("Download failed: the global proxy in Settings is invalid. " +
@@ -1652,22 +1561,9 @@ class WebViewManager(
         authArmed.remove(accountId)
         exitIpByAccount.remove(accountId)
         discard(accountId)
-        if (appliedProxyAccountId == accountId) {
-            // The deleted account owned the process route; clear it
-            // so nothing keeps leaving via its proxy. The next
-            // prepare re-applies the next account's effective route
-            // (its own proxy, the global proxy, or direct).
-            appliedProxyKey = null
-            appliedProxyAccountId = null
-            appliedProxySettings = null
-            appliedProxySource = null
-            if (proxySupported()) {
-                try {
-                    ProxyController.getInstance().clearProxyOverride(
-                        Executor { it.run() }, Runnable { })
-                } catch (e: Exception) { /* next prepare re-applies */ }
-            }
-        }
+        // The applied route is left alone: other live pages may share
+        // it, and clearing it would send them out direct. The next
+        // account to load applies its own.
         try {
             val p = ProfileStore.getInstance().getProfile(accountId)
             p?.cookieManager?.removeAllCookies(null)
@@ -1930,7 +1826,7 @@ class WebViewManager(
             host: String?,
             realm: String?
         ) {
-            val settings = appliedProxySettings
+            val settings = ProxyRoute.settings
             val username = settings?.username
             val attempts = (proxyAuthAttempts[accountId] ?: 0) + 1
             proxyAuthAttempts[accountId] = attempts
@@ -2051,7 +1947,9 @@ class WebViewManager(
             // WebView is unusable afterwards, so drop it; reopening the
             // account builds a fresh one on the same profile.
             if (view != null && webViews[accountId] === view) {
+                closePopup(accountId)
                 webViews.remove(accountId); ready.remove(accountId)
+                loadedProxyKey.remove(accountId)
                 try {
                     (view.parent as? android.view.ViewGroup)?.removeView(view)
                     view.destroy()
@@ -2217,5 +2115,103 @@ class QuotaService(
               } catch (_) { return null; }
             })();
         """.trimIndent()
+    }
+}
+
+/**
+ * The one network route of this process. ProxyController applies to
+ * every WebView in the app, so the activity's pages and
+ * AutoApproveService's pages must agree on it here; [RouteSwitch]
+ * holds the ordering rules. Main thread only.
+ */
+object ProxyRoute {
+    private val switch = RouteSwitch()
+    private var relay: LocalLoopbackProxyRelay? = null
+
+    /** Settings of the route applied last, for proxy auth challenges. */
+    var settings: AccountProxySettings? = null
+        private set
+
+    val appliedKey: String? get() = switch.appliedKey
+
+    fun register(owner: RoutePages) = switch.register(owner)
+    fun unregister(owner: RoutePages) = switch.unregister(owner)
+    fun othersOnlyWantDirect(owner: RoutePages): Boolean =
+        switch.othersOnlyWant(owner, EffectiveProxy.DIRECT)
+
+    /** Saved proxy settings of [accountIds] changed: close their pages. */
+    fun onSettingsChanged(accountIds: Set<String>) {
+        switch.closeAccounts(accountIds)
+        // The key does not show a changed password, so a proxied (or
+        // half-applied) route is applied again before anything loads.
+        if (appliedKey != EffectiveProxy.DIRECT) switch.forget()
+    }
+
+    /**
+     * Applies the proxy [wanted] returns (null = not wanted any more) or
+     * clears the override for a direct account, and WAITS for
+     * ProxyController's listener: the docs are explicit that connections
+     * are not guaranteed to use the new setting until it fires. No
+     * fallback rule is ever added: a dead proxy fails the load instead
+     * of silently using the phone's real IP.
+     */
+    suspend fun apply(wanted: () -> EffectiveProxy?): Boolean = switch.switchTo {
+        val effective = wanted()
+        when {
+            effective == null || effective.invalid -> null
+            WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE) ->
+                RouteSwitch.Target(effective.key) { override(effective) }
+            // Direct accounts still work; a wanted proxy honestly
+            // cannot be honoured on this WebView.
+            effective.settings == null -> RouteSwitch.Target(effective.key) { true }
+            else -> {
+                Log.d(WebViewManager.NAV_TAG, "decision=proxy-unsupported")
+                null
+            }
+        }
+    }
+
+    private suspend fun override(effective: EffectiveProxy): Boolean {
+        val wanted = effective.settings
+        settings = wanted
+        val executor = Executor { runnable -> runnable.run() }
+        val applied = suspendCancellableCoroutine<Boolean> { cont ->
+            val listener = Runnable { if (cont.isActive) cont.resume(true) }
+            try {
+                relay?.stop(); relay = null
+                if (wanted == null) {
+                    ProxyController.getInstance().clearProxyOverride(executor, listener)
+                } else {
+                    val config = ProxyConfig.Builder()
+                        .addProxyRule(proxyRule(wanted))
+                        .addBypassRule("127.0.0.1")
+                        .addBypassRule("localhost")
+                        .addBypassRule("<local>")
+                        .build()
+                    ProxyController.getInstance().setProxyOverride(config, executor, listener)
+                }
+            } catch (e: Exception) {
+                if (cont.isActive) cont.resume(false)
+            }
+        }
+        Log.d(WebViewManager.NAV_TAG, if (applied) {
+            "decision=proxy-applied type=${wanted?.type?.raw ?: "direct"}" +
+                " source=${effective.source?.name?.lowercase(Locale.ROOT) ?: "direct"}"
+        } else "decision=proxy-apply-failed")
+        return applied
+    }
+
+    private fun proxyRule(wanted: AccountProxySettings): String {
+        val password = ProxyPasswordCrypto.decrypt(wanted.passwordCipher)
+        if (wanted.username.isNullOrEmpty() && password.isNullOrEmpty()) {
+            val host = if (wanted.host.contains(':')) "[${wanted.host}]" else wanted.host
+            return "${wanted.type.raw}://$host:${wanted.port}"
+        }
+        val started = LocalLoopbackProxyRelay(
+            RelayUpstream(wanted.type.raw, wanted.host, wanted.port, wanted.username, password)
+        )
+        started.start()
+        relay = started
+        return "http://127.0.0.1:${started.localPort}"
     }
 }
