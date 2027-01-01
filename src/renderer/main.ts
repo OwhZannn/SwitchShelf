@@ -2185,11 +2185,6 @@ function renderDashboardStage(): string {
         quotaHtml = `<div class="dash-row"><span class="dash-muted">Quota · </span>Syncing quota…</div>`;
       }
 
-      if (isMacRedesign() && svc.isMuse) {
-        quotaHtml = `<div class="mac-quota-caption"><span>${selText("Total token remaining", "Total token tersisa")}</span><strong>—</strong></div>
-          <div class="dash-quota-bar mac-quota-unknown" role="img" aria-label="Total token unavailable"></div>
-          <div class="hint-text">${selText("Total unavailable · see usage", "Total belum tersedia · lihat Usage")}</div>`;
-      }
       const lastSynced = acc.lastSyncedAtMs
         ? new Date(acc.lastSyncedAtMs).toLocaleString()
         : "Never synced";
@@ -5893,7 +5888,8 @@ function bindEvents(): void {
 
   document.getElementById("btn-top-primary-cta")?.addEventListener("click", () => {
     const sec = snapshot?.activeSection ?? "accounts";
-    if (sec === "accounts") void openAddAccountModal();
+    // The toolbar shows "Add account" in all three sections.
+    if (sec === "accounts" || sec === "dashboard" || sec === "usage") void openAddAccountModal();
     else if (sec === "groups") void openCreateGroupModal();
     else if (sec === "skills_plugins") {
       if (skillsTab === "skills") void openNewSkillModal();
