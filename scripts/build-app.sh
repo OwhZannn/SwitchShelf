@@ -45,6 +45,7 @@ swiftc -O \
   "$ROOT_DIR/macos/Sources/ExternalTransport.swift" \
   "$ROOT_DIR/macos/Sources/GroupEngine.swift" \
   "$ROOT_DIR/macos/Sources/Updater.swift" \
+  "$ROOT_DIR/macos/Sources/DevUpdater.swift" \
   "$ROOT_DIR/macos/Sources/NativeHudToast.swift" \
   "$ROOT_DIR/macos/Sources/RelayService.swift" \
   "$ROOT_DIR/macos/Sources/UsageTracker.swift" \
@@ -59,6 +60,10 @@ if [ "${SWITCHSHELF_DEV:-0}" = "1" ]; then
   /usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier com.fallahibagaskara.switchshelf.dev" "$CONTENTS/Info.plist"
   /usr/libexec/PlistBuddy -c "Set :CFBundleDisplayName SwitchShelf Dev" "$CONTENTS/Info.plist"
   /usr/libexec/PlistBuddy -c "Set :CFBundleName SwitchShelf Dev" "$CONTENTS/Info.plist"
+  if [ -n "${SWITCHSHELF_DEV_BUILD:-}" ]; then
+    [[ "$SWITCHSHELF_DEV_BUILD" =~ ^[1-9][0-9]{3,}$ ]] || { echo "Invalid Dev build number"; exit 1; }
+    /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $SWITCHSHELF_DEV_BUILD" "$CONTENTS/Info.plist"
+  fi
 fi
 cp "$ROOT_DIR/icons/AppIcon.icns" "$RES_DIR/AppIcon.icns"
 cp "$ROOT_DIR/icons/trayTemplate.png" "$RES_DIR/trayTemplate.png"

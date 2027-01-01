@@ -3791,6 +3791,7 @@ function renderModal(): string {
 
   if (modal.kind === "update") {
     const upd = snapshot.updateState;
+    const devChannel = snapshot.appVersion.includes("-dev.");
     const isBusy = upd?.status === "downloading" || upd?.status === "installing" || upd?.status === "checking";
     const pct = Math.round((upd?.progress || 0) * 100);
     return `
@@ -3803,6 +3804,7 @@ function renderModal(): string {
           <div class="modal-body">
             <div class="field-row" style="flex-wrap:wrap">
               <span class="badge muted">${bi("当前", "Current")} v${esc(snapshot.appVersion)}</span>
+              ${devChannel ? '<span class="badge ok">macOS Dev · ARM64</span>' : ""}
               ${
                 upd?.latestVersion
                   ? `${ICO.arrowRight}<span class="badge ${upd.hasUpdate ? "" : "ok"}">${upd.hasUpdate ? bi("发现新版本", "New") : bi("已是最新", "Latest")} v${esc(upd.latestVersion)}</span>`
@@ -3823,7 +3825,7 @@ function renderModal(): string {
                   ? `<div class="update-error-banner">
                       <strong>⚠️ Auto-update failed (not restarted)</strong>
                       <div>${esc(upd.message || "Network connection interrupted, download incomplete")}</div>
-                      <div class="err-tip">Click "Retry auto-update" below to retry automatically via the compatibility channel; if the network is still limited, click "Go to GitHub" to download the installer manually and install it by overwriting.</div>
+                      <div class="err-tip">${devChannel ? selText("Retry when ready, or download the Dev DMG from the release page. The production app is not replaced.", "Coba lagi atau unduh DMG Dev dari halaman rilis. Aplikasi produksi tidak diganti.") : 'Click "Retry auto-update" below to retry automatically via the compatibility channel; if the network is still limited, click "Go to GitHub" to download the installer manually and install it by overwriting.'}</div>
                     </div>`
                   : `<div class="hint-text">${esc(upd?.message || bi("点击下方「检查更新」即可从 GitHub Releases 获取最新版本。", "Click Check for Updates to fetch the latest GitHub Release."))}</div>`
             }
@@ -3832,6 +3834,7 @@ function renderModal(): string {
                 ? `<div class="release-notes-box" data-no-i18n="1">${esc(pickLocalizedReleaseNotes(upd.releaseNotes, resolveLang(languagePref)))}</div>`
                 : ""
             }
+            ${devChannel ? '<div class="hint-text" data-no-i18n="1">Update channel: develop/macos-redesign · GitHub pre-releases only · SHA-256 verified · Previous app retained for recovery</div>' : ""}
             <div class="toggle-row" style="border-top:1px solid var(--border);padding-top:10px;margin-top:4px">
               <div>
                 <strong>${bi("启动时自动检查更新", "Auto-check updates on launch")}</strong>
@@ -3845,8 +3848,8 @@ function renderModal(): string {
                 <span>${bi("源码与发行版都在 GitHub 仓库，问题与建议欢迎提 Issue。", "Source code and releases live in the GitHub repo; bug reports and ideas are welcome as Issues.")}</span>
               </div>
               <div class="update-repo-actions">
-                <button class="btn sm" data-open-url="${GITHUB_REPO_URL}">${ICO.github} ${bi("查看 GitHub 仓库", "View on GitHub")}</button>
-                <button class="btn xs ghost" data-open-url="${GITHUB_ISSUE_URL}">${bi("提建议 / 报 Bug", "Feedback")}</button>
+                <button class="btn sm" data-open-url="${devChannel ? "https://github.com/OwhZannn/SwitchShelf/releases" : GITHUB_REPO_URL}">${ICO.github} ${bi("查看 GitHub 仓库", "View on GitHub")}</button>
+                <button class="btn xs ghost" data-open-url="${devChannel ? "https://github.com/OwhZannn/SwitchShelf/issues/new" : GITHUB_ISSUE_URL}">${bi("提建议 / 报 Bug", "Feedback")}</button>
               </div>
             </div>
           </div>

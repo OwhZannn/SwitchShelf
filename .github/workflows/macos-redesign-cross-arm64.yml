@@ -39,13 +39,19 @@ jobs:
           python3 macos/tests/make_skill_archives.py "$RUNNER_TEMP/skill-fixtures"
           swiftc macos/Sources/SkillArchive.swift macos/tests/SkillArchiveTest.swift -o "$RUNNER_TEMP/skill-archive-test"
           "$RUNNER_TEMP/skill-archive-test" "$RUNNER_TEMP/skill-fixtures"
+      - name: Test Dev updater metadata
+        run: |
+          swiftc macos/Sources/Updater.swift macos/Sources/DevUpdater.swift macos/tests/DevUpdaterTest.swift -o "$RUNNER_TEMP/dev-updater-test"
+          "$RUNNER_TEMP/dev-updater-test"
       - name: Compile and assemble isolated native app
         env:
           SWITCHSHELF_DEV: '1'
           SWITCHSHELF_TARGET_ARCH: arm64
         run: |
           test "$(uname -m)" = x86_64
+          export SWITCHSHELF_DEV_BUILD="$((GITHUB_RUN_NUMBER * 1000 + GITHUB_RUN_ATTEMPT))"
           npm run build:app
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' dist/SwitchShelf.app/Contents/Info.plist)" = "$SWITCHSHELF_DEV_BUILD"
           lipo -archs dist/SwitchShelf.app/Contents/MacOS/MuseSwitcher | grep -qw arm64
           test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' dist/SwitchShelf.app/Contents/Info.plist)" = com.fallahibagaskara.switchshelf.dev
           codesign --verify --deep --strict dist/SwitchShelf.app
@@ -65,3 +71,37 @@ jobs:
           path: dist-dev/*
           if-no-files-found: error
           retention-days: 7
+
+  publish:
+    if: github.ref == 'refs/heads/develop/macos-redesign'
+    needs: verify
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    timeout-minutes: 5
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: SwitchShelf-macOS-dev-arm64-cross
+          path: dist-dev
+      - name: Publish isolated macOS Dev prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          build="$((GITHUB_RUN_NUMBER * 1000 + GITHUB_RUN_ATTEMPT))"
+          tag="macos-dev-$build"
+          cd dist-dev
+          sha256sum -c SHA256SUMS
+          gh release create "$tag" SwitchShelf-dev-macOS-arm64.zip SwitchShelf-dev-macOS-arm64.dmg SHA256SUMS \
+            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease --latest=false \
+            --title "SwitchShelf macOS Dev build $build" \
+            --notes "ARM64 development channel (develop/macos-redesign). Commit: $GITHUB_SHA. Install by DMG once, then use Updates in SwitchShelf Dev. Not notarized."
+          expected="sha256:$(sha256sum SwitchShelf-dev-macOS-arm64.zip | cut -d ' ' -f1)"
+          for attempt in 1 2 3 4 5; do
+            actual="$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$tag" --jq '.assets[] | select(.name == "SwitchShelf-dev-macOS-arm64.zip") | .digest')"
+            if [ "$actual" = "$expected" ]; then exit 0; fi
+            sleep 3
+          done
+          echo "Release ZIP digest unavailable or mismatched; Dev updater will reject it."
+          exit 1

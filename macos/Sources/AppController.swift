@@ -962,17 +962,14 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
   }
 
   private func currentAppVersion() -> String {
-    (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "1.1.0"
+    let base = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "1.1.0"
+    if developmentBuild, let build = devBuildNumber() { return "\(base)-dev.\(build)" }
+    return base
   }
 
   @discardableResult
   func performUpdateCheck(silent: Bool) async -> ManagerSnapshot {
-    if developmentBuild {
-      updateState.message = "Development build: production updates are disabled."
-      if !silent { notice = updateState.message; emitSnapshot() }
-      return makeSnapshot()
-    }
-    if updateState.status == "downloading" || updateState.status == "installing" {
+    if updateState.status == "downloading" || updateState.status == "installing" || updateState.status == "checking" {
       return makeSnapshot()
     }
     let ver = currentAppVersion()
@@ -981,7 +978,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
     updateState.message = "Checking GitHub for the latest version…"
     emitSnapshot()
 
-    let res = await fetchLatestGithubRelease(currentVersion: ver)
+    let res = developmentBuild ? await fetchDevGithubRelease(currentBuild: devBuildNumber(), currentVersion: ver) : await fetchLatestGithubRelease(currentVersion: ver)
     updateState = res
     if !silent {
       if res.hasUpdate {
@@ -998,11 +995,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
   }
 
   func performAutoInstallUpdate() async throws -> ManagerSnapshot {
-    guard !developmentBuild else { throw AppError("Production updates are disabled in the development build") }
     guard updateState.hasUpdate, let dlUrl = updateState.downloadUrl, !dlUrl.isEmpty else {
       throw AppError("No new version is available to install automatically. Check for updates first")
     }
-    guard updateState.status != "downloading" && updateState.status != "installing" else {
+    guard updateState.status != "downloading" && updateState.status != "installing" && updateState.status != "checking" else {
       return makeSnapshot()
     }
 
@@ -1015,12 +1011,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
     emitSnapshot()
 
     do {
-      let prepared = try await downloadAndPrepareAutoUpdate(
-        downloadUrl: dlUrl,
-        expectedSize: expectedSize,
-        expectedSha256: expectedSha,
-        currentVersion: ver
-      ) { [weak self] status, progress, msg in
+      let progressHandler: @Sendable (String, Double, String) -> Void = { [weak self] status, progress, msg in
         Task { @MainActor [weak self] in
           guard let self else { return }
           self.updateState.status = status
@@ -1030,6 +1021,13 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
         }
       }
 
+      let prepared: (scriptArgs: [String], targetAppPath: String)
+      if developmentBuild {
+        prepared = try await prepareDevAutoUpdate(state: updateState, currentBuild: devBuildNumber(), currentVersion: ver, onProgress: progressHandler)
+      } else {
+        prepared = try await downloadAndPrepareAutoUpdate(downloadUrl: dlUrl, expectedSize: expectedSize, expectedSha256: expectedSha, currentVersion: ver, onProgress: progressHandler)
+      }
+
       updateState.status = "installing"
       updateState.progress = 1.0
       updateState.message = "Replacing with the new version and restarting automatically…"
@@ -1037,7 +1035,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
       let snap = makeSnapshot()
       emitSnapshot(snap)
 
-      try spawnSwapAndRelaunchHelper(scriptArgs: prepared.scriptArgs)
+      if developmentBuild { try spawnDevSwapAndRelaunchHelper(scriptArgs: prepared.scriptArgs) }
+      else { try spawnSwapAndRelaunchHelper(scriptArgs: prepared.scriptArgs) }
       DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) { [weak self] in
         self?.quitApp()
       }
