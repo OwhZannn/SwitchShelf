@@ -17,6 +17,7 @@ struct UpdateState: Codable, Equatable {
   var assetName: String?
   var assetSize: Int64?
   var assetSha256: String? = nil
+  var buildNotes: [DevBuildNotes]? = nil
   var publishedAt: String?
   var checkedAtMs: Int64?
   var progress: Double
@@ -48,7 +49,7 @@ struct UpdateState: Codable, Equatable {
                       url: String? = nil, size: Int = 200_000) -> [String: Any] {
     var asset: [String: Any] = ["name": name, "state": "uploaded", "size": size, "browser_download_url": url ?? devDownloadURL(build: n)]
     asset["digest"] = digest
-    return ["tag_name": "macos-dev-\(n)", "prerelease": prerelease, "draft": draft, "assets": [asset]]
+    return ["tag_name": "macos-dev-\(n)", "prerelease": prerelease, "draft": draft, "assets": [asset], "body": "notes \(n)"]
   }
   static func main() throws {
     func select(_ items: [[String: Any]]) throws -> UpdateState {
@@ -56,8 +57,10 @@ struct UpdateState: Codable, Equatable {
     }
     let normal = try select([release(3002), release(2999), release(4001), release(5001, prerelease: false), release(6001, draft: true)])
     precondition(normal.hasUpdate && normal.latestVersion == "dev.4001" && normal.assetSha256 == String(repeating: "a", count: 64))
+    precondition(normal.buildNotes?.map(\.build) == [4001, 3002] && normal.buildNotes?.first?.notes == "notes 4001")
     let onlyOld = try select([release(3001), release(2001)])
     precondition(!onlyOld.hasUpdate && onlyOld.status == "up_to_date")
+    precondition(onlyOld.buildNotes?.map(\.build) == [3001])
     let stable = try select([["tag_name":"v99.0.0","prerelease":false,"draft":false], release(5000, prerelease: false)])
     precondition(!stable.hasUpdate)
     let invalid = [release(4001, name: "SwitchShelf-win.zip"), release(4001, digest: nil), release(4001, digest: "bad"),

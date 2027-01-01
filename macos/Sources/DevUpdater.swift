@@ -8,6 +8,12 @@ let devUpdateAsset = "SwitchShelf-dev-macOS-arm64.zip"
 let devUpdateBundleId = "com.fallahibagaskara.switchshelf.dev"
 private let maxDevUpdateBytes: Int64 = 128 * 1024 * 1024
 
+/// What one Dev build changed, as published with its release.
+struct DevBuildNotes: Codable, Equatable {
+  var build: Int
+  var notes: String
+}
+
 func devBuildNumber(_ bundle: Bundle = .main) -> Int? {
   guard bundle.bundleIdentifier == devUpdateBundleId,
         let raw = bundle.object(forInfoDictionaryKey: "CFBundleVersion") as? String,
@@ -40,6 +46,17 @@ func selectDevRelease(_ releases: [[String: Any]], currentBuild: Int, currentVer
           let tag = r["tag_name"] as? String, let build = devTagBuild(tag), build > currentBuild else { return nil }
     return (build, r)
   }
+  // Every build the user has not installed yet, newest first; when there is
+  // none, the installed build, so its changes can still be read afterwards.
+  let published = releases.compactMap { r -> DevBuildNotes? in
+    guard r["prerelease"] as? Bool == true, r["draft"] as? Bool == false,
+          let tag = r["tag_name"] as? String, let build = devTagBuild(tag),
+          let body = r["body"] as? String, !body.isEmpty else { return nil }
+    return DevBuildNotes(build: build, notes: String(body.prefix(8000)))
+  }
+  state.buildNotes = Array(published
+    .filter { candidates.isEmpty ? $0.build == currentBuild : $0.build > currentBuild }
+    .sorted { $0.build > $1.build }.prefix(10))
   guard let (build, release) = candidates.max(by: { $0.0 < $1.0 }) else {
     state.status = "up_to_date"
     state.message = "No newer macOS Dev build was found."

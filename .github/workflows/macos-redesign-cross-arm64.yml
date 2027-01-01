@@ -29,6 +29,8 @@ jobs:
           npm ci
           npm run typecheck
           npm test
+      - name: Check release notes
+        run: python3 macos/tools/release_notes.py macos/RELEASE_NOTES.md
       - name: Check toolbar layout in headless Chrome
         run: |
           chrome="/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
@@ -92,6 +94,7 @@ jobs:
       contents: write
     timeout-minutes: 5
     steps:
+      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           name: SwitchShelf-macOS-dev-arm64-cross
@@ -103,12 +106,18 @@ jobs:
           set -euo pipefail
           build="$((GITHUB_RUN_NUMBER * 1000 + GITHUB_RUN_ATTEMPT))"
           tag="macos-dev-$build"
+          previous="$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '[.[] | select(.tag_name | startswith("macos-dev-"))][0].tag_name // ""')"
+          : > "$RUNNER_TEMP/previous.md"
+          if [ -n "$previous" ]; then
+            gh api -H "Accept: application/vnd.github.raw" "repos/$GITHUB_REPOSITORY/contents/macos/RELEASE_NOTES.md?ref=$previous" > "$RUNNER_TEMP/previous.md" || : > "$RUNNER_TEMP/previous.md"
+          fi
+          python3 macos/tools/release_notes.py macos/RELEASE_NOTES.md "$RUNNER_TEMP/previous.md" "$GITHUB_SHA" > "$RUNNER_TEMP/notes.md"
           cd dist-dev
           sha256sum -c SHA256SUMS
           gh release create "$tag" SwitchShelf-dev-macOS-arm64.zip SwitchShelf-dev-macOS-arm64.dmg SHA256SUMS \
             --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease --latest=false \
             --title "SwitchShelf macOS Dev build $build" \
-            --notes "ARM64 development channel (develop/macos-redesign). Commit: $GITHUB_SHA. Install by DMG once, then use Updates in SwitchShelf Dev. Not notarized."
+            --notes-file "$RUNNER_TEMP/notes.md"
           expected="sha256:$(sha256sum SwitchShelf-dev-macOS-arm64.zip | cut -d ' ' -f1)"
           for attempt in 1 2 3 4 5; do
             actual="$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$tag" --jq '.assets[] | select(.name == "SwitchShelf-dev-macOS-arm64.zip") | .digest')"

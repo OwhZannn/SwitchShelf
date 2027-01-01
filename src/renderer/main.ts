@@ -72,6 +72,7 @@ import type {
   ScheduledTaskItem,
   SharedCapabilityItem,
   SkillScope,
+  UpdateState,
 } from "../shared/types";
 import type { MuseDesktopApi, SkillPackagePreview } from "./bridge";
 import { createNativeMuseApi } from "./bridge";
@@ -88,7 +89,7 @@ import {
   type ShareCardRenderResult,
 } from "./group-share-card";
 import { loadLanguagePref, resolveLang, saveLanguagePref, t } from "./i18n";
-import { applyDomI18nPass, pickLocalizedReleaseNotes, translateEnToId, translateZhToEn } from "./i18n-dom";
+import { applyDomI18nPass, parseReleaseNotes, pickLocalizedReleaseNotes, translateEnToId, translateZhToEn } from "./i18n-dom";
 import { BRAND_LOGO_SVG, ICO } from "./icons";
 
 const api: MuseDesktopApi = createNativeMuseApi();
@@ -1942,7 +1943,22 @@ async function previewMacPackage(file?: File): Promise<void> {
   finally { packageBusy = false; render(); }
 }
 
+function buildNotesHtml(builds: NonNullable<UpdateState["buildNotes"]>, pending: boolean): string {
+  const items = builds.map(({ build, notes }) => {
+    const { kind, text } = parseReleaseNotes(notes, resolveLang(languagePref));
+    const badge = kind === "major"
+      ? `<span class="badge warn" title="${selText("New features or changed behaviour", "Fitur baru atau perubahan cara kerja")}">Major</span>`
+      : kind === "minor"
+        ? `<span class="badge muted" title="${selText("Fixes and small improvements", "Perbaikan dan peningkatan kecil")}">Minor</span>`
+        : "";
+    return `<div class="build-notes"><div class="field-row"><strong>Build ${build}</strong>${badge}</div>${esc(text)}</div>`;
+  });
+  return `<div data-no-i18n="1"><strong>${pending ? selText("What's new", "Yang baru") : selText("In this version", "Di versi ini")}</strong></div>
+    <div class="release-notes-box" data-no-i18n="1">${items.join("")}</div>`;
+}
+
 let vpnBusy = false;
+let vpnImportError = "";
 
 function vpnShortcutTitle(): string {
   const vpn = snapshot?.vpn;
@@ -1958,6 +1974,35 @@ async function changeVpn(action: () => Promise<unknown>): Promise<void> {
   await runAction(action);
   vpnBusy = false;
   render();
+}
+
+/** The reason stays in the panel; a toast is gone before it can be read. */
+async function importVpn(): Promise<void> {
+  vpnImportError = "";
+  await changeVpn(async () => {
+    try {
+      await api.importVpnConfig();
+    } catch (err) {
+      vpnImportError = err instanceof Error ? err.message : String(err);
+      throw err;
+    }
+  });
+}
+
+function vpnImportErrorText(): string {
+  const reasons: Array<[string, string]> = [
+    ["not a valid WireGuard", "File ini bukan konfigurasi WireGuard yang valid."],
+    ["exactly one [Peer]", "File harus berisi tepat satu bagian [Peer]."],
+    ["key is missing or invalid", "Kunci WireGuard di file tidak ada atau salah."],
+    ["IPv4 Address is required", "File harus punya Address IPv4."],
+    ["DNS server is required", "File harus punya baris DNS, supaya nama situs tidak dicari di luar VPN."],
+    ["Endpoint must be", "Endpoint harus berupa alamat IP dan port, bukan nama server."],
+    ["AllowedIPs must", "AllowedIPs harus 0.0.0.0/0 supaya semua trafik lewat VPN."],
+    ["Choose a WireGuard .conf", "Pilih file berakhiran .conf, maksimal 64 KiB."],
+    ["save the VPN configuration in Keychain", "Keychain menolak menyimpan konfigurasi."],
+  ];
+  const known = reasons.find(([en]) => vpnImportError.includes(en));
+  return selText(vpnImportError, known ? `${known[1]} (${vpnImportError})` : vpnImportError);
 }
 
 function embeddedVpnPanel(): string {
@@ -1983,6 +2028,7 @@ function embeddedVpnPanel(): string {
     <div class="panel-card-desc">${selText("Import a WireGuard .conf file, for example from Proton VPN. No other app needed. Experimental: not yet tested for IP or DNS leaks on a real Mac.", "Impor file WireGuard .conf, misalnya dari Proton VPN. Tidak perlu aplikasi lain. Eksperimental: kebocoran IP atau DNS belum diuji di Mac sungguhan.")}</div></div>
     <span class="badge ${cls}" id="vpn-status">${text}</span></div>
     ${vpn.label ? `<div><strong>${esc(vpn.label)}</strong></div>` : ""}
+    ${vpnImportError ? `<div class="update-error-banner" id="vpn-import-error"><strong>${selText("Import failed", "Impor gagal")}</strong><div>${esc(vpnImportErrorText())}</div></div>` : ""}
     ${explain ? `<div class="hint-text">${esc(explain)}</div>` : ""}
     <div class="mac-vpn-actions">
       ${vpn.label ? `<button class="btn ${vpn.enabled ? "" : "primary"}" id="vpn-toggle" ${off}>${vpn.enabled ? selText("Turn off", "Matikan") : selText("Turn on", "Aktifkan")}</button>` : vpn.enabled ? `<button class="btn" id="vpn-toggle" ${off}>${selText("Turn off", "Matikan")}</button>` : ""}
@@ -3889,7 +3935,9 @@ function renderModal(): string {
                   : `<div class="hint-text">${esc(upd?.message || bi("点击下方「检查更新」即可从 GitHub Releases 获取最新版本。", "Click Check for Updates to fetch the latest GitHub Release."))}</div>`
             }
             ${
-              upd?.releaseNotes
+              upd?.buildNotes?.length
+                ? buildNotesHtml(upd.buildNotes, upd.hasUpdate)
+                : upd?.releaseNotes
                 ? `<div class="release-notes-box" data-no-i18n="1">${esc(pickLocalizedReleaseNotes(upd.releaseNotes, resolveLang(languagePref)))}</div>`
                 : ""
             }
@@ -6849,7 +6897,7 @@ function bindEvents(): void {
     if (provider !== "proton" && provider !== "wireguard") return;
     void runAction(() => api.openExternalVpnClient(provider), selText("Client opened — confirm connection in the VPN app", "Klien dibuka — konfirmasi koneksi di aplikasi VPN"));
   });
-  document.getElementById("vpn-import")?.addEventListener("click", () => void changeVpn(() => api.importVpnConfig()));
+  document.getElementById("vpn-import")?.addEventListener("click", () => void importVpn());
   document.getElementById("vpn-reconnect")?.addEventListener("click", () => void changeVpn(() => api.reconnectVpn()));
   document.getElementById("vpn-toggle")?.addEventListener("click", () => {
     const enable = !snapshot?.vpn?.enabled;

@@ -2372,6 +2372,12 @@ button {
   overflow-y: auto;
 }
 
+.build-notes + .build-notes {
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
+}
+
 .stage-empty-simple {
   flex: 1;
   display: flex;

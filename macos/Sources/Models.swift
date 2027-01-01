@@ -921,6 +921,8 @@ struct UpdateState: Codable, Equatable {
   var assetName: String?
   var assetSize: Int64?
   var assetSha256: String? = nil
+  /// Dev channel: changes of each build not installed yet.
+  var buildNotes: [DevBuildNotes]? = nil
   var publishedAt: String?
   var checkedAtMs: Int64?
   var progress: Double

@@ -1813,6 +1813,18 @@ export function pickLocalizedReleaseNotes(
   return text;
 }
 
+/** Splits published notes into their type and the text to show. */
+export function parseReleaseNotes(
+  raw: string,
+  lang: "en-US" | "id-ID"
+): { kind: "major" | "minor" | null; text: string } {
+  const text = pickLocalizedReleaseNotes(raw, lang);
+  const type = text.match(/^(?:Type|Jenis): *(Major|Minor) *(?:\r?\n|$)/i);
+  return type
+    ? { kind: type[1].toLowerCase() as "major" | "minor", text: text.slice(type[0].length).trim() }
+    : { kind: null, text };
+}
+
 export function applyDomI18nPass(root: HTMLElement, lang: DomLang): void {
   const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
   let node: Node | null = walker.nextNode();

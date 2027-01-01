@@ -452,6 +452,8 @@ export interface UpdateState {
   assetName: string | null;
   assetSize: number | null;
   assetSha256?: string | null;
+  /** macOS Dev channel: changes of each build not installed yet, newest first. */
+  buildNotes?: Array<{ build: number; notes: string }> | null;
   publishedAt: string | null;
   checkedAtMs: number | null;
   progress: number;
