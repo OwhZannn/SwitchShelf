@@ -1,0 +1,33 @@
+name: macOS redesign preflight
+on:
+  push:
+    branches: ['develop/macos-redesign']
+    paths: ['src/**', 'macos/**', 'scripts/**', '.github/workflows/macos-redesign-preflight.yml']
+permissions:
+  contents: read
+jobs:
+  test:
+    if: github.ref == 'refs/heads/develop/macos-redesign'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: npm
+      - name: Validate renderer and shared logic
+        run: |
+          npm ci
+          npm run typecheck
+          npm test
+          npm run audit:gate
+      - name: Validate portable ZIP fixtures
+        run: |
+          python3 macos/tests/make_skill_archives.py "$RUNNER_TEMP/skill-fixtures"
+          if command -v swiftc >/dev/null; then
+            swiftc macos/Sources/SkillArchive.swift macos/tests/SkillArchiveTest.swift -o "$RUNNER_TEMP/skill-archive-test"
+            "$RUNNER_TEMP/skill-archive-test" "$RUNNER_TEMP/skill-fixtures"
+          else
+            echo "Swift unavailable on Linux; native CI remains required."
+          fi
