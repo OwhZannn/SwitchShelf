@@ -1989,16 +1989,20 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
     panel.canChooseFiles = true
     panel.canChooseDirectories = false
     panel.allowsMultipleSelection = false
-    panel.allowedContentTypes = [.plainText] + [UTType(filenameExtension: "conf")].compactMap { $0 }
+    // Any file can be picked: downloads are often renamed (".conf.txt"), and
+    // the content check below is what decides.
     guard panel.runModal() == .OK, let url = panel.url else { return }
     let info = try url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
-    guard url.pathExtension.lowercased() == "conf", info.isRegularFile == true,
-          let size = info.fileSize, size > 0, size <= 64 * 1024
+    if url.pathExtension.lowercased() == "zip" {
+      throw AppError("This is a ZIP archive. Open it first, then import one .conf file from it.")
+    }
+    guard info.isRegularFile == true, let size = info.fileSize, size > 0, size <= 64 * 1024
     else { throw AppError("Choose a WireGuard .conf file (maximum 64 KiB)") }
     let config = try Data(contentsOf: url)
     try await VpnTunnel.check(config, helper: helper)
     try await Task.detached { try VpnConfigStore.save(config) }.value
-    store.settings.vpnLabel = String(url.deletingPathExtension().lastPathComponent.prefix(60))
+    store.settings.vpnLabel = String(url.lastPathComponent
+      .replacingOccurrences(of: #"(\.(conf|txt))+$"#, with: "", options: [.regularExpression, .caseInsensitive]).prefix(60))
     StorePersistence.saveAtomic(store, to: storeUrl)
     if store.settings.vpnEnabled { await connectVpn() }
   }

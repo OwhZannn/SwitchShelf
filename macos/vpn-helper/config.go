@@ -5,6 +5,8 @@ import (
 	"errors"
 	"net"
 	"net/netip"
+	"regexp"
+	"strconv"
 	"strings"
 
 	"github.com/go-ini/ini"
@@ -21,8 +23,9 @@ var (
 	errKeys     = errors.New("a WireGuard key is missing or invalid")
 	errAddress  = errors.New("an IPv4 Address is required")
 	errDNS      = errors.New("a DNS server is required, otherwise site names would be looked up outside the VPN")
-	errEndpoint = errors.New("Endpoint must be a numeric IP address and port")
-	errRoutes   = errors.New("AllowedIPs must route all traffic (0.0.0.0/0)")
+	errEndpoint = errors.New("Endpoint must be a server address and port")
+	errLookup   = errors.New("the VPN server name could not be found")
+	errRoutes   = errors.New("AllowedIPs must cover the whole internet (0.0.0.0/0)")
 )
 
 func values(s *ini.Section, name string) []string {
@@ -39,10 +42,58 @@ func values(s *ini.Section, name string) []string {
 	return out
 }
 
-// parseConfig applies the same rules as the Android import: one peer, a full
-// IPv4 route, tunnel DNS and a numeric endpoint. PostUp and similar commands
-// are ignored, never executed.
-func parseConfig(raw []byte) (*wireproxy.Configuration, error) {
+// coversInternet accepts 0.0.0.0/0 and the equivalents WireGuard apps write:
+// two halves, or a long list that leaves out private networks. It probes one
+// public address in every /8. What a list leaves out is dropped by the tunnel,
+// never sent outside it, so this rule is about usefulness, not safety.
+func coversInternet(routes []netip.Prefix) bool {
+	for i := 1; i < 224; i++ {
+		if i == 10 || i == 127 {
+			continue
+		}
+		if !routed(routes, netip.AddrFrom4([4]byte{byte(i), 200, 7, 7})) {
+			return false
+		}
+	}
+	return true
+}
+
+func routed(routes []netip.Prefix, a netip.Addr) bool {
+	for _, p := range routes {
+		if p.Contains(a) {
+			return true
+		}
+	}
+	return false
+}
+
+// parseEndpoint splits "host:port". The host may be a name: looking it up
+// reveals only the VPN server, as with any WireGuard app.
+func parseEndpoint(v string) (host string, port string, ok bool) {
+	host, port, err := net.SplitHostPort(v)
+	if err != nil {
+		return "", "", false
+	}
+	if n, err := strconv.ParseUint(port, 10, 16); err != nil || n == 0 {
+		return "", "", false
+	}
+	if a, err := netip.ParseAddr(host); err == nil {
+		return host, port, a.Zone() == ""
+	}
+	// A numeric-looking name is a mistyped address, not a host name.
+	if !hostName.MatchString(host) || len(host) > 253 || strings.Trim(host, "0123456789.") == "" {
+		return "", "", false
+	}
+	return host, port, true
+}
+
+var hostName = regexp.MustCompile(`^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)*\.?$`)
+
+// parseConfig accepts one peer that carries all internet traffic and a DNS
+// server inside the tunnel. PostUp and similar commands are ignored, never
+// executed. lookup turns a server name into an address; nothing else is ever
+// looked up outside the tunnel.
+func parseConfig(raw []byte, lookup func(host string) (netip.Addr, error)) (*wireproxy.Configuration, error) {
 	if len(raw) == 0 || len(raw) > maxConfigBytes {
 		return nil, errFormat
 	}
@@ -72,19 +123,23 @@ func parseConfig(raw []byte) (*wireproxy.Configuration, error) {
 		}
 	}
 
-	endpoint, err := netip.ParseAddrPort(peer.Key("endpoint").String())
-	if err != nil || endpoint.Port() == 0 || endpoint.Addr().Zone() != "" {
+	host, port, ok := parseEndpoint(peer.Key("endpoint").String())
+	if !ok {
 		return nil, errEndpoint
 	}
-	full := false
+	var routes []netip.Prefix
 	for _, v := range values(peer, "allowedips") {
 		p, err := netip.ParsePrefix(v)
-		if err != nil || p.Bits() != 0 {
-			return nil, errRoutes
+		if err != nil {
+			a, aerr := netip.ParseAddr(v)
+			if aerr != nil {
+				return nil, errRoutes
+			}
+			p = netip.PrefixFrom(a, a.BitLen())
 		}
-		full = full || p.Addr().Is4()
+		routes = append(routes, p.Masked())
 	}
-	if !full {
+	if !coversInternet(routes) {
 		return nil, errRoutes
 	}
 	dns := values(iface, "dns")
@@ -98,6 +153,12 @@ func parseConfig(raw []byte) (*wireproxy.Configuration, error) {
 	}
 	if len(servers) == 0 {
 		return nil, errDNS
+	}
+	// A list without private networks can leave out the tunnel's own DNS.
+	for _, a := range servers {
+		if !routed(routes, a) {
+			routes = append(routes, netip.PrefixFrom(a, a.BitLen()))
+		}
 	}
 	var addresses []netip.Addr
 	has4 := false
@@ -124,6 +185,16 @@ func parseConfig(raw []byte) (*wireproxy.Configuration, error) {
 	if iface.Key("privatekey").String() == "" || peer.Key("publickey").String() == "" {
 		return nil, errKeys
 	}
+	allowed := make([]string, len(routes))
+	for i, p := range routes {
+		allowed[i] = p.String()
+	}
+	peer.DeleteKey("allowedips")
+	if _, err := peer.NewKey("allowedips", strings.Join(allowed, ",")); err != nil {
+		return nil, errRoutes
+	}
+	// wireproxy would look a name up itself; it only ever gets an address.
+	peer.DeleteKey("endpoint")
 	device := &wireproxy.DeviceConfig{MTU: 1420}
 	if err := wireproxy.ParseInterface(file, device); err != nil {
 		return nil, errKeys
@@ -131,6 +202,14 @@ func parseConfig(raw []byte) (*wireproxy.Configuration, error) {
 	if err := wireproxy.ParsePeers(file, &device.Peers); err != nil {
 		return nil, errKeys
 	}
+	addr, err := netip.ParseAddr(host)
+	if err != nil {
+		if addr, err = lookup(host); err != nil {
+			return nil, errLookup
+		}
+	}
+	target := net.JoinHostPort(addr.String(), port)
+	device.Peers[0].Endpoint = &target
 	if device.MTU < 576 || device.MTU > 65535 {
 		return nil, errFormat
 	}

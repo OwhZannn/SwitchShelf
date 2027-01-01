@@ -10,9 +10,13 @@ package main
 
 import (
 	"bufio"
+	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log"
+	"net"
+	"net/netip"
 	"os"
 	"strconv"
 	"strings"
@@ -33,7 +37,8 @@ func main() {
 	case "check":
 		raw, err := io.ReadAll(io.LimitReader(os.Stdin, maxConfigBytes+1))
 		if err == nil {
-			_, err = parseConfig(raw)
+			// Importing must also work offline, so a name is not looked up here.
+			_, err = parseConfig(raw, func(string) (netip.Addr, error) { return netip.IPv4Unspecified(), nil })
 		}
 		if err != nil {
 			fmt.Println(err)
@@ -61,7 +66,25 @@ func run(stdin io.Reader, stdout io.Writer) error {
 	if _, err := io.ReadFull(in, raw); err != nil {
 		return errFormat
 	}
-	conf, err := parseConfig(raw)
+	closed := make(chan struct{})
+	go func() {
+		_, _ = io.Copy(io.Discard, in)
+		close(closed)
+	}()
+	conf, err := parseConfig(raw, lookupServer)
+	for errors.Is(err, errLookup) {
+		// No network yet, for example right after waking up. The proxy port
+		// is still closed, so accounts stay blocked while this retries.
+		if _, werr := fmt.Fprintln(stdout, "handshake 0"); werr != nil {
+			return nil
+		}
+		select {
+		case <-closed:
+			return nil
+		case <-time.After(2 * time.Second):
+		}
+		conf, err = parseConfig(raw, lookupServer)
+	}
 	if err != nil {
 		return err
 	}
@@ -74,11 +97,6 @@ func run(stdin io.Reader, stdout io.Writer) error {
 		BindAddress: "127.0.0.1:" + strconv.Itoa(port), Username: user, Password: password,
 	}).SpawnRoutine(tun)
 
-	closed := make(chan struct{})
-	go func() {
-		_, _ = io.Copy(io.Discard, in)
-		close(closed)
-	}()
 	tick := time.NewTicker(time.Second)
 	defer tick.Stop()
 	for {
@@ -93,6 +111,21 @@ func run(stdin io.Reader, stdout io.Writer) error {
 			}
 		}
 	}
+}
+
+func lookupServer(host string) (netip.Addr, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	found, err := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+	if err != nil || len(found) == 0 {
+		return netip.Addr{}, errLookup
+	}
+	for _, a := range found {
+		if a.Unmap().Is4() {
+			return a.Unmap(), nil
+		}
+	}
+	return found[0], nil
 }
 
 func lastHandshake(dev *device.Device) int64 {

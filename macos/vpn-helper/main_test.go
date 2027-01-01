@@ -172,6 +172,12 @@ func TestTunnelCarriesTrafficAndNamesAndFailsClosed(t *testing.T) {
 	}
 }
 
+// What WireGuard for macOS writes for "Exclude private IPs", without its DNS entry.
+const noPrivate = "0.0.0.0/5, 8.0.0.0/7, 11.0.0.0/8, 12.0.0.0/6, 16.0.0.0/4, 32.0.0.0/3, 64.0.0.0/2, 128.0.0.0/3, " +
+	"160.0.0.0/5, 168.0.0.0/6, 172.0.0.0/12, 172.32.0.0/11, 172.64.0.0/10, 172.128.0.0/9, 173.0.0.0/8, 174.0.0.0/7, " +
+	"176.0.0.0/4, 192.0.0.0/9, 192.128.0.0/11, 192.160.0.0/13, 192.169.0.0/16, 192.170.0.0/15, 192.172.0.0/14, " +
+	"192.176.0.0/12, 192.192.0.0/10, 193.0.0.0/8, 194.0.0.0/7, 196.0.0.0/6, 200.0.0.0/5, 208.0.0.0/4"
+
 func TestParseConfig(t *testing.T) {
 	priv, pub := b64(key(t).Bytes()), b64(key(t).PublicKey().Bytes())
 	valid := "# Proton style\n[Interface]\nPrivateKey = " + priv + "\nAddress = 10.2.0.2/32\nDNS = 10.2.0.1\n\n[Peer]\n# ID-FREE#1\nPublicKey = " + pub +
@@ -197,21 +203,38 @@ func TestParseConfig(t *testing.T) {
 		"too large":          {valid + strings.Repeat("#", maxConfigBytes), errFormat},
 		"two peers":          {valid + "\n[Peer]\nPublicKey = " + pub + "\n", errPeer},
 		"no dns":             {edit("DNS = 10.2.0.1\n", ""), errDNS},
-		"host name endpoint": {edit("192.0.2.7:", "vpn.example.com:"), errEndpoint},
+		"host name endpoint": {edit("192.0.2.7:", "vpn.example.com:"), nil},
+		"mistyped address":   {edit("192.0.2.7:", "192.0.2.777:"), errEndpoint},
+		"no port":            {edit("192.0.2.7:51820", "vpn.example.com"), errEndpoint},
+		"unknown name":       {edit("192.0.2.7:", "missing.example.com:"), errLookup},
+		"two halves":         {edit("0.0.0.0/0, ::/0", "0.0.0.0/1, 128.0.0.0/1"), nil},
+		"no private ranges":  {edit("0.0.0.0/0, ::/0", noPrivate), nil},
+		"one range missing":  {edit("0.0.0.0/0, ::/0", strings.Replace(noPrivate, "64.0.0.0/2", "64.0.0.0/3", 1)), errRoutes},
 		"split route":        {edit("0.0.0.0/0, ::/0", "10.0.0.0/8"), errRoutes},
-		"partly split":       {edit("0.0.0.0/0, ::/0", "0.0.0.0/0, 10.0.0.0/8"), errRoutes},
-		"split second line":  {edit("AllowedIPs = 0.0.0.0/0, ::/0", "AllowedIPs = 0.0.0.0/0\nAllowedIPs = 10.0.0.0/8"), errRoutes},
+		"redundant":          {edit("0.0.0.0/0, ::/0", "0.0.0.0/0, 10.0.0.0/8"), nil},
+		"second line":        {edit("AllowedIPs = 0.0.0.0/0, ::/0", "AllowedIPs = 0.0.0.0/0\nAllowedIPs = 10.0.0.0/8"), nil},
 		"ipv6 only address":  {edit("10.2.0.2/32", "fd00::2/128"), errAddress},
 		"short key":          {edit(priv, "abcd"), errKeys},
 		"no key":             {edit("PrivateKey = "+priv+"\n", ""), errKeys},
 		"environment":        {edit(priv, "$HOME"), errFormat},
 	} {
-		got, err := parseConfig([]byte(c.conf))
+		got, err := parseConfig([]byte(c.conf), func(host string) (netip.Addr, error) {
+			if host != "vpn.example.com" {
+				return netip.Addr{}, errLookup
+			}
+			return netip.MustParseAddr("192.0.2.9"), nil
+		})
 		if err != c.want {
 			t.Errorf("%s: got %v, want %v", name, err, c.want)
 		}
 		if err == nil && (got.Device.Peers[0].KeepAlive != 25 || len(got.Device.DNS) != 1) {
 			t.Errorf("%s: keepalive or DNS lost", name)
+		}
+		if err == nil && !routed(got.Device.Peers[0].AllowedIPs, got.Device.DNS[0]) {
+			t.Errorf("%s: DNS is not routed through the tunnel", name)
+		}
+		if name == "host name endpoint" && err == nil && *got.Device.Peers[0].Endpoint != "192.0.2.9:51820" {
+			t.Errorf("%s: endpoint is %s", name, *got.Device.Peers[0].Endpoint)
 		}
 	}
 }

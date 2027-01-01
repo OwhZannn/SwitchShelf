@@ -29,6 +29,17 @@ struct VpnTunnelTest {
       expect(!error.localizedDescription.contains(secret), "error text quotes the key")
     }
 
+    #if canImport(Security)
+    // The keychain this Mac really uses. No bundle id here, so the app's own entry is not touched.
+    try VpnConfigStore.save(config)
+    let changed = config + Data("# 2\n".utf8)
+    try VpnConfigStore.save(changed)
+    let stored = try VpnConfigStore.load()
+    expect(stored == changed, "keychain returned something else")
+    try VpnConfigStore.remove()
+    expect((try? VpnConfigStore.load()) == nil, "keychain entry not removed")
+    #endif
+
     let tunnel = VpnTunnel(helper: helper)
     var phases: [String] = []
     tunnel.onChange = { phases.append(tunnel.phase) }

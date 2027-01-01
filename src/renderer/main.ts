@@ -1996,9 +1996,10 @@ function vpnImportErrorText(): string {
     ["key is missing or invalid", "Kunci WireGuard di file tidak ada atau salah."],
     ["IPv4 Address is required", "File harus punya Address IPv4."],
     ["DNS server is required", "File harus punya baris DNS, supaya nama situs tidak dicari di luar VPN."],
-    ["Endpoint must be", "Endpoint harus berupa alamat IP dan port, bukan nama server."],
-    ["AllowedIPs must", "AllowedIPs harus 0.0.0.0/0 supaya semua trafik lewat VPN."],
-    ["Choose a WireGuard .conf", "Pilih file berakhiran .conf, maksimal 64 KiB."],
+    ["Endpoint must be", "Endpoint harus berisi alamat server dan port, misalnya 203.0.113.9:51820."],
+    ["AllowedIPs must", "AllowedIPs harus mencakup seluruh internet (0.0.0.0/0)."],
+    ["Choose a WireGuard .conf", "Pilih file WireGuard .conf, maksimal 64 KiB."],
+    ["ZIP archive", "Ini arsip ZIP. Buka dulu, lalu impor satu file .conf dari dalamnya."],
     ["save the VPN configuration in Keychain", "Keychain menolak menyimpan konfigurasi."],
   ];
   const known = reasons.find(([en]) => vpnImportError.includes(en));
