@@ -25,6 +25,9 @@ func compareSemver(_ a: String, _ b: String) -> Int {
 }
 
 private final class TrustedMacUpdaterRedirectDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+  private let development: Bool
+  init(development: Bool) { self.development = development }
+
   func urlSession(
     _ session: URLSession,
     task: URLSessionTask,
@@ -32,7 +35,7 @@ private final class TrustedMacUpdaterRedirectDelegate: NSObject, URLSessionTaskD
     newRequest request: URLRequest,
     completionHandler: @escaping (URLRequest?) -> Void
   ) {
-    guard let nextUrl = request.url, isTrustedMacUpdaterHop(nextUrl) else {
+    guard let nextUrl = request.url, isTrustedMacUpdaterHop(nextUrl, development: development) else {
       completionHandler(nil)
       return
     }
@@ -40,25 +43,25 @@ private final class TrustedMacUpdaterRedirectDelegate: NSObject, URLSessionTaskD
   }
 }
 
-private func isTrustedMacUpdaterHop(_ url: URL) -> Bool {
+private func isTrustedMacUpdaterHop(_ url: URL, development: Bool = false) -> Bool {
   guard url.scheme?.lowercased() == "https", let host = url.host?.lowercased() else { return false }
   if host == "api.github.com" {
-    return url.path.lowercased().hasPrefix("/repos/fallahibagaskara/switchshelf/")
+    return development ? url.path.lowercased().hasPrefix("/repos/owhzannn/switchshelf/releases") : url.path.lowercased().hasPrefix("/repos/fallahibagaskara/switchshelf/")
   }
   if host == "github.com" {
-    return url.path.lowercased().hasPrefix("/fallahibagaskara/switchshelf/releases/download/")
+    return development ? url.path.lowercased().hasPrefix("/owhzannn/switchshelf/releases/download/macos-dev-") : url.path.lowercased().hasPrefix("/fallahibagaskara/switchshelf/releases/download/")
   }
   return host == "objects.githubusercontent.com"
     || host == "release-assets.githubusercontent.com"
 }
 
-private func makeUpdaterSession(timeout: TimeInterval) -> URLSession {
+func makeUpdaterSession(timeout: TimeInterval, development: Bool = false) -> URLSession {
   let cfg = URLSessionConfiguration.ephemeral
   cfg.timeoutIntervalForRequest = timeout
   cfg.timeoutIntervalForResource = max(timeout, 180)
   cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
   cfg.urlCache = nil
-  return URLSession(configuration: cfg, delegate: TrustedMacUpdaterRedirectDelegate(), delegateQueue: nil)
+  return URLSession(configuration: cfg, delegate: TrustedMacUpdaterRedirectDelegate(development: development), delegateQueue: nil)
 }
 
 private func curlFetchData(url: String, headers: [String: String], timeoutSec: Int = 20) throws -> Data {
@@ -212,14 +215,15 @@ func fetchLatestGithubRelease(currentVersion: String) async -> UpdateState {
   }
 }
 
-private func downloadViaURLSession(
+func downloadViaURLSession(
   url: URL,
   zipFile: URL,
   expectedSize: Int64?,
   currentVersion: String,
+  maxBytes: Int64? = nil, development: Bool = false,
   onProgress: @escaping @Sendable (String, Double, String) -> Void
 ) async throws -> Int64 {
-  let session = makeUpdaterSession(timeout: 45)
+  let session = makeUpdaterSession(timeout: 45, development: development)
   defer { session.invalidateAndCancel() }
   var req = URLRequest(url: url, timeoutInterval: 180)
   req.setValue("MuseSwitcher/\(currentVersion)", forHTTPHeaderField: "User-Agent")
@@ -242,6 +246,7 @@ private func downloadViaURLSession(
   do {
     for try await byte in bytes {
       chunk.append(byte)
+      if let limit = maxBytes, received + Int64(chunk.count) > limit { throw AppError("Update package exceeds the approved size") }
       if chunk.count >= 65536 {
         try fh.write(contentsOf: chunk)
         received += Int64(chunk.count)
@@ -323,7 +328,7 @@ private func downloadViaCurlFallback(
   }.value
 }
 
-private func parseGithubSha256Digest(_ raw: String?) -> String? {
+func parseGithubSha256Digest(_ raw: String?) -> String? {
   guard let s = raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !s.isEmpty else { return nil }
   let hex = s.hasPrefix("sha256:") ? String(s.dropFirst("sha256:".count)) : s
   let hexSet = CharacterSet(charactersIn: "0123456789abcdef")

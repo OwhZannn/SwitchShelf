@@ -1,0 +1,128 @@
+name: macOS redesign arm64 cross-build (Intel Mac)
+on:
+  push:
+    branches: ['develop/macos-redesign']
+    paths: ['macos/**', 'src/**', 'scripts/**', '.github/workflows/macos-redesign-cross-arm64.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: macos-redesign-cross-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  verify:
+    if: github.ref == 'refs/heads/develop/macos-redesign'
+    runs-on: macos-15-intel
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: npm
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.x'
+          cache-dependency-path: macos/vpn-helper/go.sum
+      - name: Install and validate renderer
+        run: |
+          npm ci
+          npm run typecheck
+          npm test
+      - name: Check release notes
+        run: python3 macos/tools/release_notes.py macos/RELEASE_NOTES.md
+      - name: Check toolbar layout in headless Chrome
+        run: |
+          chrome="/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+          if test -x "$chrome"; then
+            "$chrome" --headless --disable-gpu --no-sandbox --user-data-dir="$RUNNER_TEMP/toolbar-chrome" --dump-dom --window-size=2000,800 "file://$PWD/macos/tests/toolbar-layout.html" > "$RUNNER_TEMP/toolbar-layout.html"
+            grep 'data-result="PASS"' "$RUNNER_TEMP/toolbar-layout.html" || { cat "$RUNNER_TEMP/toolbar-layout.html"; exit 1; }
+          else
+            echo "::warning::Chrome unavailable; toolbar fixture not run"
+          fi
+      - name: Test archive safety on macOS
+        run: |
+          python3 macos/tests/make_skill_archives.py "$RUNNER_TEMP/skill-fixtures"
+          swiftc macos/Sources/SkillArchive.swift macos/tests/SkillArchiveTest.swift -o "$RUNNER_TEMP/skill-archive-test"
+          "$RUNNER_TEMP/skill-archive-test" "$RUNNER_TEMP/skill-fixtures"
+      - name: Test Dev updater metadata
+        run: |
+          swiftc macos/Sources/Updater.swift macos/Sources/DevUpdater.swift macos/tests/DevUpdaterTest.swift -o "$RUNNER_TEMP/dev-updater-test"
+          "$RUNNER_TEMP/dev-updater-test"
+      - name: Test VPN helper and its controller
+        run: |
+          (cd macos/vpn-helper && go vet ./... && go test -count=1 ./... && go build -o "$RUNNER_TEMP/vpn-helper" .)
+          swiftc -parse-as-library macos/tests/AppErrorStub.swift macos/Sources/VpnTunnel.swift macos/tests/VpnTunnelTest.swift -o "$RUNNER_TEMP/vpn-tunnel-test"
+          "$RUNNER_TEMP/vpn-tunnel-test" "$RUNNER_TEMP/vpn-helper"
+      - name: Compile and assemble isolated native app
+        env:
+          SWITCHSHELF_DEV: '1'
+          SWITCHSHELF_TARGET_ARCH: arm64
+        run: |
+          test "$(uname -m)" = x86_64
+          export SWITCHSHELF_DEV_BUILD="$((GITHUB_RUN_NUMBER * 1000 + GITHUB_RUN_ATTEMPT))"
+          npm run build:app
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' dist/SwitchShelf.app/Contents/Info.plist)" = "$SWITCHSHELF_DEV_BUILD"
+          lipo -archs dist/SwitchShelf.app/Contents/MacOS/MuseSwitcher | grep -qw arm64
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' dist/SwitchShelf.app/Contents/Info.plist)" = com.fallahibagaskara.switchshelf.dev
+          codesign --verify --deep --strict dist/SwitchShelf.app
+          lipo -archs dist/SwitchShelf.app/Contents/MacOS/vpn-helper | grep -qw arm64
+          codesign --verify --strict dist/SwitchShelf.app/Contents/MacOS/vpn-helper
+          test -s dist/SwitchShelf.app/Contents/Resources/vpn-helper-licenses.txt
+      - name: Package development app and DMG
+        run: |
+          mkdir -p dist-dev "$RUNNER_TEMP/dev-dmg"
+          ditto dist/SwitchShelf.app "$RUNNER_TEMP/dev-dmg/SwitchShelf Dev.app"
+          ln -s /Applications "$RUNNER_TEMP/dev-dmg/Applications"
+          ditto -c -k --keepParent "$RUNNER_TEMP/dev-dmg/SwitchShelf Dev.app" dist-dev/SwitchShelf-dev-macOS-arm64.zip
+          hdiutil create -ov -format UDZO -volname "SwitchShelf Dev" -srcfolder "$RUNNER_TEMP/dev-dmg" dist-dev/SwitchShelf-dev-macOS-arm64.dmg
+          hdiutil verify dist-dev/SwitchShelf-dev-macOS-arm64.dmg
+          cd dist-dev
+          shasum -a 256 *.zip *.dmg > SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SwitchShelf-macOS-dev-arm64-cross
+          path: dist-dev/*
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    if: github.ref == 'refs/heads/develop/macos-redesign'
+    needs: verify
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: SwitchShelf-macOS-dev-arm64-cross
+          path: dist-dev
+      - name: Publish isolated macOS Dev prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          build="$((GITHUB_RUN_NUMBER * 1000 + GITHUB_RUN_ATTEMPT))"
+          tag="macos-dev-$build"
+          previous="$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '[.[] | select(.tag_name | startswith("macos-dev-"))][0].tag_name // ""')"
+          : > "$RUNNER_TEMP/previous.md"
+          if [ -n "$previous" ]; then
+            gh api -H "Accept: application/vnd.github.raw" "repos/$GITHUB_REPOSITORY/contents/macos/RELEASE_NOTES.md?ref=$previous" > "$RUNNER_TEMP/previous.md" || : > "$RUNNER_TEMP/previous.md"
+          fi
+          python3 macos/tools/release_notes.py macos/RELEASE_NOTES.md "$RUNNER_TEMP/previous.md" "$GITHUB_SHA" > "$RUNNER_TEMP/notes.md"
+          cd dist-dev
+          sha256sum -c SHA256SUMS
+          gh release create "$tag" SwitchShelf-dev-macOS-arm64.zip SwitchShelf-dev-macOS-arm64.dmg SHA256SUMS \
+            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease --latest=false \
+            --title "SwitchShelf macOS Dev build $build" \
+            --notes-file "$RUNNER_TEMP/notes.md"
+          expected="sha256:$(sha256sum SwitchShelf-dev-macOS-arm64.zip | cut -d ' ' -f1)"
+          for attempt in 1 2 3 4 5; do
+            actual="$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$tag" --jq '.assets[] | select(.name == "SwitchShelf-dev-macOS-arm64.zip") | .digest')"
+            if [ "$actual" = "$expected" ]; then exit 0; fi
+            sleep 3
+          done
+          echo "Release ZIP digest unavailable or mismatched; Dev updater will reject it."
+          exit 1

@@ -303,7 +303,7 @@ struct AccountBotState: Codable, Equatable {
 struct AccountProxyState: Codable, Equatable {
   var accountId: String
   var state: String
-  /// "account" (own proxy) | "global" (inherited desktop global
+  /// "account" (own proxy) | "vpn" (imported WireGuard) | "global" (inherited desktop global
   /// proxy because the account's own proxy is blank).
   var source: String? = nil
   var label: String
@@ -829,11 +829,17 @@ struct AppSettings: Codable, Equatable {
   /// Local-only — BackupPayload carries no settings, so it is
   /// excluded from every backup/sync/export by construction.
   var globalProxyUrl: String? = nil
+  /// Imported WireGuard VPN (macOS). The file itself is in Keychain; only
+  /// its name and the on/off choice are stored here. On stays on after a
+  /// restart, so accounts are blocked rather than direct until it connects.
+  var vpnEnabled: Bool = false
+  var vpnLabel: String? = nil
 
   enum CodingKeys: String, CodingKey {
     case theme, language, minimizeToTray, globalShortcut, autoApprove, isolateSameProxyKeepAlive
     case sameProxyWarmLimit, pauseBackgroundConnections, desktopNotifications
     case silentSyncIntervalMins, skillsWatchDir, downloadDir, webdav, autoCheckUpdates, relay, globalProxyUrl
+    case vpnEnabled, vpnLabel
   }
 
   init(
@@ -898,6 +904,8 @@ struct AppSettings: Codable, Equatable {
     autoCheckUpdates = try c.decodeIfPresent(Bool.self, forKey: .autoCheckUpdates) ?? true
     relay = try c.decodeIfPresent(RelayConfig.self, forKey: .relay) ?? RelayConfig()
     globalProxyUrl = try c.decodeIfPresent(String.self, forKey: .globalProxyUrl)
+    vpnEnabled = try c.decodeIfPresent(Bool.self, forKey: .vpnEnabled) ?? false
+    vpnLabel = try c.decodeIfPresent(String.self, forKey: .vpnLabel)
   }
 }
 
@@ -913,6 +921,8 @@ struct UpdateState: Codable, Equatable {
   var assetName: String?
   var assetSize: Int64?
   var assetSha256: String? = nil
+  /// Dev channel: changes of each build not installed yet.
+  var buildNotes: [DevBuildNotes]? = nil
   var publishedAt: String?
   var checkedAtMs: Int64?
   var progress: Double
@@ -1142,6 +1152,7 @@ struct ManagerSnapshot: Codable {
   var downloads: [DownloadItemRecord]
   var relayState: RelayState
   var autoApproveLog: [AutoApproveLogEntry]
+  var vpn: VpnState
 }
 
 func defaultQuickPrompts() -> [QuickPromptRecord] {
@@ -1514,11 +1525,15 @@ enum StorePersistence {
   }
 
   static func saveAtomic(_ store: MuseStoreFile, to url: URL) {
+    try? saveAtomicChecked(store, to: url)
+  }
+
+  static func saveAtomicChecked(_ store: MuseStoreFile, to url: URL) throws {
     let dir = url.deletingLastPathComponent()
-    try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
     let encoder = JSONEncoder()
     encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-    guard let data = try? encoder.encode(store) else { return }
+    let data = try encoder.encode(store)
     let tmp = dir.appendingPathComponent(".muse-store.tmp.\(UUID().uuidString)")
     do {
       try data.write(to: tmp, options: .atomic)
@@ -1531,6 +1546,7 @@ enum StorePersistence {
       try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
     } catch {
       try? FileManager.default.removeItem(at: tmp)
+      throw error
     }
   }
 }

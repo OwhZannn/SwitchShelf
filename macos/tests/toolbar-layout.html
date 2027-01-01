@@ -1,0 +1,33 @@
+<!doctype html>
+<html data-platform="darwin" data-theme="dark">
+<head><meta charset="utf-8"><link rel="stylesheet" href="../../src/renderer/styles.css"></head>
+<body><div id="app"></div>
+<script>
+const app = document.getElementById('app');
+const icon = '<svg viewBox="0 0 24 24" width="16" height="16"><path d="M3 3H21V21H3Z" fill="none" stroke="currentColor"/></svg>';
+const button = (cls, label) => '<button class="'+cls+'">'+label+'</button>';
+const tools = Array.from({length:11},()=>button('top-icon-btn',icon)).join('');
+const results = [];
+for (const width of [980,1024,1280,1440,1920]) {
+  for (const fullscreen of [false,true]) {
+    for (const lang of ['en','id']) {
+      document.documentElement.dataset.fullscreen = String(fullscreen);
+      const labels = lang === 'en' ? ['Dashboard','Workspace','Group Chat','Skills & Plugins','Usage'] : ['Dashboard','Ruang Kerja','Obrolan Grup','Skill & Plugin','Usage'];
+      app.style.width=width+'px';
+      app.innerHTML='<header class="topbar"><div class="topbar-left">'+button('top-icon-btn',icon)+'<div class="brand-pill"><div class="brand-mark">'+icon+'</div><span class="brand-name">SwitchShelf</span></div>'+button('version-pill','v0.1.4')+'</div><nav class="topbar-nav">'+labels.map((x,i)=>button('nav-pill',icon+'<span>'+x+'</span>'+(i===1?'<span class="nav-alert-pill">Pending approval 99</span>':''))).join('')+'</nav><div class="topbar-right">'+tools+'<div class="top-divider"></div>'+button('btn sm',lang==='en'?'Back to Workspace':'Kembali ke Ruang Kerja')+'</div></header>';
+      const rect = cls => app.querySelector(cls).getBoundingClientRect();
+      const header=rect('.topbar'), left=rect('.topbar-left'), nav=rect('.topbar-nav'), right=rect('.topbar-right');
+      const fit = sel => {const e=app.querySelector(sel);return e.scrollWidth<=e.clientWidth+1;};
+      const pass=header.height===84 && left.right<=right.left && nav.top>=Math.max(left.bottom,right.bottom) && nav.bottom<=header.bottom && fit('.topbar-nav') && fit('.topbar-right') && fit('.topbar-left');
+      results.push({width,fullscreen,lang,pass});
+    }
+  }
+}
+document.documentElement.dataset.fullscreen = 'false';
+app.style.width='360px';
+app.innerHTML='<header class="topbar mini-topbar"><div class="topbar-left"><div class="mini-acc-rail">'+Array.from({length:8},()=>button('mini-acc-chip','Account')).join('')+'</div></div><div class="topbar-right">'+button('top-icon-btn',icon)+'</div></header>';
+const h=app.querySelector('.topbar').getBoundingClientRect(),l=app.querySelector('.topbar-left').getBoundingClientRect(),r=app.querySelector('.topbar-right').getBoundingClientRect();
+results.push({width:360,mini:true,pass:h.height===44&&l.right<=r.left&&r.right<=h.right});
+document.body.innerHTML='<pre id="result">'+JSON.stringify(results)+'</pre>';
+document.body.dataset.result=results.every(x=>x.pass)?'PASS':'FAIL';
+</script></body></html>

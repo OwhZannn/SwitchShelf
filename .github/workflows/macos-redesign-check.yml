@@ -1,0 +1,68 @@
+name: macOS redesign development check
+on:
+  push:
+    branches: ['develop/macos-redesign']
+    paths: ['macos/**', 'src/**', 'scripts/**', '.github/workflows/macos-redesign-check.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: macos-redesign-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  verify:
+    if: github.ref == 'refs/heads/develop/macos-redesign'
+    runs-on: macos-15
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: npm
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.x'
+          cache-dependency-path: macos/vpn-helper/go.sum
+      - name: Install and validate renderer
+        run: |
+          npm ci
+          npm run typecheck
+          npm test
+      - name: Test archive safety on macOS
+        run: |
+          python3 macos/tests/make_skill_archives.py "$RUNNER_TEMP/skill-fixtures"
+          swiftc macos/Sources/SkillArchive.swift macos/tests/SkillArchiveTest.swift -o "$RUNNER_TEMP/skill-archive-test"
+          "$RUNNER_TEMP/skill-archive-test" "$RUNNER_TEMP/skill-fixtures"
+      - name: Test VPN helper and its controller
+        run: |
+          (cd macos/vpn-helper && go vet ./... && go test -count=1 ./... && go build -o "$RUNNER_TEMP/vpn-helper" .)
+          swiftc -parse-as-library macos/tests/AppErrorStub.swift macos/Sources/VpnTunnel.swift macos/tests/VpnTunnelTest.swift -o "$RUNNER_TEMP/vpn-tunnel-test"
+          "$RUNNER_TEMP/vpn-tunnel-test" "$RUNNER_TEMP/vpn-helper"
+      - name: Compile and assemble isolated native app
+        env:
+          SWITCHSHELF_DEV: '1'
+        run: |
+          test "$(uname -m)" = arm64
+          npm run build:app
+          lipo -archs dist/SwitchShelf.app/Contents/MacOS/MuseSwitcher | grep -qw arm64
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' dist/SwitchShelf.app/Contents/Info.plist)" = com.fallahibagaskara.switchshelf.dev
+          codesign --verify --deep --strict dist/SwitchShelf.app
+          lipo -archs dist/SwitchShelf.app/Contents/MacOS/vpn-helper | grep -qw arm64
+          codesign --verify --strict dist/SwitchShelf.app/Contents/MacOS/vpn-helper
+          test -s dist/SwitchShelf.app/Contents/Resources/vpn-helper-licenses.txt
+      - name: Package development app and DMG
+        run: |
+          mkdir -p dist-dev "$RUNNER_TEMP/dev-dmg"
+          ditto dist/SwitchShelf.app "$RUNNER_TEMP/dev-dmg/SwitchShelf Dev.app"
+          ln -s /Applications "$RUNNER_TEMP/dev-dmg/Applications"
+          ditto -c -k --keepParent "$RUNNER_TEMP/dev-dmg/SwitchShelf Dev.app" dist-dev/SwitchShelf-dev-macOS-arm64.zip
+          hdiutil create -ov -format UDZO -volname "SwitchShelf Dev" -srcfolder "$RUNNER_TEMP/dev-dmg" dist-dev/SwitchShelf-dev-macOS-arm64.dmg
+          cd dist-dev
+          shasum -a 256 *.zip *.dmg > SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SwitchShelf-macOS-dev-arm64
+          path: dist-dev/*
+          if-no-files-found: error
+          retention-days: 7

@@ -21,7 +21,25 @@ import type {
   WebDavTestResult,
 } from "../shared/types";
 
+export interface SkillPackagePreview {
+  token: string;
+  filename: string;
+  byteCount: number;
+  fileCount: number;
+  hasClaudeManifest: boolean;
+  skills: Array<{ name: string; description: string; content: string; path: string; mayBeTruncated: boolean; scope: string }>;
+}
+
 export interface MuseDesktopApi {
+  openExternalVpnClient: (provider: "proton" | "wireguard") => Promise<{ opened: boolean; connectionVerified: false }>;
+  importVpnConfig: () => Promise<ManagerSnapshot>;
+  setVpnEnabled: (enabled: boolean) => Promise<ManagerSnapshot>;
+  reconnectVpn: () => Promise<ManagerSnapshot>;
+  removeVpnConfig: () => Promise<ManagerSnapshot>;
+  previewSkillPackage: (filename?: string, base64?: string) => Promise<SkillPackagePreview | null>;
+  cancelSkillPackage: (token: string) => Promise<{ cancelled: boolean }>;
+  installSkillPackage: (token: string) => Promise<ManagerSnapshot>;
+  exportSkillPackage: (id: string) => Promise<{ savedPath: string | null }>;
   getSnapshot: () => Promise<ManagerSnapshot>;
   onSnapshot: (cb: (snap: ManagerSnapshot) => void) => () => void;
   setSection: (section: AppSection) => Promise<ManagerSnapshot>;
@@ -300,6 +318,16 @@ async function invoke<T>(method: string, ...args: unknown[]): Promise<T> {
 export function createNativeMuseApi(): MuseDesktopApi {
   return {
     getSnapshot: () => invoke("getSnapshot"),
+    openExternalVpnClient: (provider) => invoke("openExternalVpnClient", provider),
+    importVpnConfig: () => invoke("importVpnConfig"),
+    setVpnEnabled: (enabled) => invoke("setVpnEnabled", enabled),
+    reconnectVpn: () => invoke("reconnectVpn"),
+    removeVpnConfig: () => invoke("removeVpnConfig"),
+    previewSkillPackage: (filename, base64) => filename && base64
+      ? invoke("previewSkillPackage", filename, base64) : invoke("previewSkillPackage"),
+    cancelSkillPackage: (token) => invoke("cancelSkillPackage", token),
+    installSkillPackage: (token) => invoke("installSkillPackage", token),
+    exportSkillPackage: (id) => invoke("exportSkillPackage", id),
     onSnapshot: (cb) => {
       listeners.add(cb);
       return () => listeners.delete(cb);

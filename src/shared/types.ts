@@ -121,7 +121,7 @@ export interface AccountProxyState {
   state: "saved" | "applying" | "on" | "active" | "mismatch" | "error";
   /** Which proxy is in effect: the account's own, or the desktop
    * global proxy it inherits because its own proxy is blank. */
-  source?: "account" | "global";
+  source?: "account" | "vpn" | "global";
   label: string;
   exitIp?: string | null;
   message?: string | null;
@@ -130,7 +130,7 @@ export interface AccountProxyState {
 export interface ProxyExitResult {
   ok: boolean;
   state: "active" | "mismatch" | "error" | "off";
-  source?: "account" | "global" | null;
+  source?: "account" | "vpn" | "global" | null;
   label: string;
   exitIp: string | null;
   expectedIp: string | null;
@@ -416,6 +416,19 @@ export interface AppSettings {
    * Local to this device only: excluded from every backup, sync and
    * export payload (BackupPayload carries no settings at all). */
   globalProxyUrl?: string | null;
+  /** macOS: imported WireGuard VPN turned on. It outranks the global
+   * proxy, never an account's own. Stays on across restarts. */
+  vpnEnabled?: boolean;
+  vpnLabel?: string | null;
+}
+
+/** macOS embedded WireGuard; absent on other platforms. */
+export interface VpnState {
+  available: boolean;
+  label?: string | null;
+  enabled: boolean;
+  phase: "off" | "connecting" | "connected" | "waiting" | "error";
+  message?: string | null;
 }
 
 export type UpdateStatusKind =
@@ -439,6 +452,8 @@ export interface UpdateState {
   assetName: string | null;
   assetSize: number | null;
   assetSha256?: string | null;
+  /** macOS Dev channel: changes of each build not installed yet, newest first. */
+  buildNotes?: Array<{ build: number; notes: string }> | null;
   publishedAt: string | null;
   checkedAtMs: number | null;
   progress: number;
@@ -552,4 +567,5 @@ export interface ManagerSnapshot {
   downloads?: DownloadItemRecord[];
   relayState?: RelayState;
   autoApproveLog?: AutoApproveLogEntry[];
+  vpn?: VpnState;
 }

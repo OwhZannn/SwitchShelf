@@ -3,6 +3,7 @@ import {
   COMMON_TIMEZONE_PRESETS,
   LOCAL_PROXY_PRESETS,
   effectiveProxy,
+  type ProxySource,
   maskProxyUrl,
   normalizeProxyInput,
 } from "../shared/account-network";
@@ -71,8 +72,9 @@ import type {
   ScheduledTaskItem,
   SharedCapabilityItem,
   SkillScope,
+  UpdateState,
 } from "../shared/types";
-import type { MuseDesktopApi } from "./bridge";
+import type { MuseDesktopApi, SkillPackagePreview } from "./bridge";
 import { createNativeMuseApi } from "./bridge";
 import {
   buildAuditCapabilitiesPrompt,
@@ -87,7 +89,7 @@ import {
   type ShareCardRenderResult,
 } from "./group-share-card";
 import { loadLanguagePref, resolveLang, saveLanguagePref, t } from "./i18n";
-import { applyDomI18nPass, pickLocalizedReleaseNotes, translateEnToId, translateZhToEn } from "./i18n-dom";
+import { applyDomI18nPass, parseReleaseNotes, pickLocalizedReleaseNotes, translateEnToId, translateZhToEn } from "./i18n-dom";
 import { BRAND_LOGO_SVG, ICO } from "./icons";
 
 const api: MuseDesktopApi = createNativeMuseApi();
@@ -954,6 +956,12 @@ function maskedProxyLabel(proxyUrl: string): string {
   }
 }
 
+function proxySourceText(source: ProxySource): string {
+  return source === "vpn" ? "VPN"
+    : source === "global" ? selText("Global proxy", "Proxy global")
+    : selText("Account proxy", "Proxy akun");
+}
+
 /**
  * Clear per-account proxy indicator (iOS badge parity + proof):
  * saved (set, account closed) vs on (view open through it) vs
@@ -962,26 +970,27 @@ function maskedProxyLabel(proxyUrl: string): string {
  * falls back to the real IP). Label is host:port, never credentials.
  */
 function proxyBadgeHtml(acc: MuseAccountRecord): string {
-  const eff = effectiveProxy(acc.proxyUrl, snapshot?.settings?.globalProxyUrl);
+  const eff = effectiveProxy(acc.proxyUrl, snapshot?.settings?.globalProxyUrl, snapshot?.settings?.vpnEnabled);
   if (!eff) return "";
-  const label = maskedProxyLabel(eff.url);
-  const src = selText(
-    eff.source === "global" ? "Global proxy" : "Account proxy",
-    eff.source === "global" ? "Proxy global" : "Proxy akun"
-  );
+  const label = eff.source === "vpn" ? "WireGuard" : maskedProxyLabel(eff.url);
+  const src = proxySourceText(eff.source);
   const st = (snapshot?.proxyStates || []).find((s) => s.accountId === acc.id);
   const state = st && st.label === label && (st.source ?? eff.source) === eff.source
     ? st.state
     : snapshot?.warmAccountIds.includes(acc.id) ? "on" : "saved";
   const exit = st?.exitIp ? ` · exit ${st.exitIp}` : "";
-  const fixHint = eff.source === "global"
+  const fixHint = eff.source === "vpn"
+    ? selText("Reconnect or turn it off in Settings → VPN.", "Sambungkan ulang atau matikan di Pengaturan → VPN.")
+    : eff.source === "global"
     ? selText("Fix or clear it in Settings → Global proxy.", "Perbaiki atau hapus di Pengaturan → Proxy global.")
     : selText("Fix it in Configure.", "Perbaiki di Konfigurasi akun.");
   const byState: Record<string, { cls: string; text: string; title: string }> = {
     saved: {
       cls: "muted",
       text: `${src} ${selText("saved", "tersimpan")} · ${label}`,
-      title: eff.source === "global"
+      title: eff.source === "vpn"
+        ? selText("This account has no proxy of its own, so it opens through the imported VPN.", "Akun ini tidak punya proxy sendiri, jadi dibuka lewat VPN yang diimpor.")
+        : eff.source === "global"
         ? selText("This account has no proxy of its own, so it uses the global proxy from Settings. It applies as soon as the account opens.", "Akun ini tidak punya proxy sendiri, jadi memakai proxy global dari Pengaturan. Berlaku begitu akun dibuka.")
         : selText("Set for this account; it applies as soon as the account opens. Saving a proxy applies immediately — no app restart.", "Terpasang untuk akun ini; berlaku begitu akun dibuka. Menyimpan proxy langsung berlaku — tanpa restart aplikasi."),
     },
@@ -1488,6 +1497,8 @@ function renderTopBar(): string {
         ${privacyPin ? `<button class="top-icon-btn" id="btn-lock-now" data-no-drag="1" title="${t("settingsPinLockNow", languagePref)}">${ICO.lock}</button>` : ""}
         <button class="top-icon-btn ${snapshot.relayState?.running ? "has-online-dot" : ""}" id="btn-open-relay-modal" data-no-drag="1" title="${snapshot.relayState?.running ? bi("手机互联运行中 · 点击查看扫码配对", "Phone Link running · Click to view QR pairing") : bi("手机互联（Muse Relay）· 手机扫码连接多个 Muse 账号", "Phone Link (Muse Relay) · Scan with your phone to connect multiple Muse accounts")}">${ICO.phone}</button>
         <button class="top-icon-btn ${sec === "sync" ? "active" : ""}" data-nav="sync" data-no-drag="1" title="${bi("加密备份与 WebDAV 同步", "Encrypted backup & WebDAV sync")}">${ICO.sync}</button>
+        ${isMacRedesign() && snapshot.accounts.length > 0 ? `<button class="top-icon-btn" id="mac-quick-switch-toolbar" data-no-drag="1" title="Quick account switcher (⌘K)">${ICO.search}</button>` : ""}
+        ${isMacRedesign() ? `<button class="top-icon-btn mac-vpn-shortcut ${snapshot.vpn?.enabled ? (snapshot.vpn.phase === "connected" ? "has-online-dot" : "has-alert-dot") : ""}" id="mac-vpn-shortcut" data-no-drag="1" title="${esc(vpnShortcutTitle())}">${ICO.shield}</button>` : ""}
         <button class="top-icon-btn ${sec === "settings" ? "active" : ""}" data-nav="settings" data-no-drag="1" title="${bi("偏好设置与检查更新", "Preferences & check for updates")}">${ICO.settings}</button>
         <button class="top-icon-btn top-lang-btn" id="btn-toggle-lang" data-no-drag="1" data-no-i18n="1" title="${resolveLang(languagePref) === "en-US" ? "Ganti ke Bahasa Indonesia" : "Switch to English"}">${resolveLang(languagePref) === "en-US" ? "ID" : "EN"}</button>
         <button class="top-icon-btn" id="btn-toggle-theme" data-no-drag="1" title="${bi("切换深浅色主题", "Switch light/dark theme")}">${isDark ? ICO.sun : ICO.moon}</button>
@@ -1731,7 +1742,7 @@ function renderAccountCard(acc: MuseAccountRecord, idx: number): string {
         ${serviceBadgeHtml(acc)}
         ${!svc.isMuse ? `<span class="badge muted">${esc(svc.homeHost)}</span>` : acc.authState !== "logged_out" ? `<span class="badge ${expiry.tone}">${esc(expiry.text)}</span>` : `<span class="badge danger">Not signed in</span>`}
         ${proxyBadgeHtml(acc)}
-        ${(() => { const effPx = effectiveProxy(acc.proxyUrl, snapshot?.settings?.globalProxyUrl); if (!effPx) return ""; const cached = loadProxyChecks()[acc.id]; if (cached && cached.proxyKey === normalizeProxyInput(effPx.url) && (cached.exitIp || cached.ok)) { const info = formatProxyCheckBadge(cached, isEnUi); return `<span class="badge ${info.stale ? "muted proxy-check-badge stale" : "ok proxy-check-badge"}" title="${esc(info.title)}">${esc(info.label)}</span>`; } return ""; })()}
+        ${(() => { const effPx = effectiveProxy(acc.proxyUrl, snapshot?.settings?.globalProxyUrl, snapshot?.settings?.vpnEnabled); if (!effPx) return ""; const cached = loadProxyChecks()[acc.id]; if (cached && cached.proxyKey === normalizeProxyInput(effPx.url) && (cached.exitIp || cached.ok)) { const info = formatProxyCheckBadge(cached, isEnUi); return `<span class="badge ${info.stale ? "muted proxy-check-badge stale" : "ok proxy-check-badge"}" title="${esc(info.title)}">${esc(info.label)}</span>`; } return ""; })()}
         ${autoApproveModeOf(acc) !== "off" ? `<span class="badge warn" title="Auto-approve ${autoApproveModeOf(acc) === "full" ? "FULL: every standard one-time Allow card is clicked automatically" : "Filtered: ordinary tool Allow buttons are clicked automatically; payment, pure deletes, passwords and sending to people stay manual"}">Auto-approve: ${autoApproveModeOf(acc) === "full" ? "FULL" : "Filtered"}</span>` : ""}
         ${svc.isMuse && botState === "working" ? `<span class="badge">Working</span>` : svc.isMuse && botState === "needs_auth" ? `<span class="badge warn">Awaiting authorization</span>` : isWarm ? `<span class="badge ok">Online</span>` : ""}
         ${svc.isMuse && isSyncing ? `<span class="badge muted">Syncing…</span>` : ""}
@@ -1740,7 +1751,7 @@ function renderAccountCard(acc: MuseAccountRecord, idx: number): string {
 
       <div class="acc-ops" data-stop-prop="1">
         <button class="btn xs ghost" data-edit-account="${esc(acc.id)}" title="Account settings / Tags / Proxy / Cookie">${ICO.sliders} Configure</button>
-        ${effectiveProxy(acc.proxyUrl, snapshot?.settings?.globalProxyUrl) ? `<button class="btn xs ghost" data-check-proxy="${esc(acc.id)}" title="${selText("Measure the exit IP inside this account's container and compare it with the proxy's exit IP", "Ukur IP keluar di dalam kontainer akun ini dan bandingkan dengan IP keluar proxy")}">${selText("Check IP", "Cek IP")}</button>` : ""}
+        ${effectiveProxy(acc.proxyUrl, snapshot?.settings?.globalProxyUrl, snapshot?.settings?.vpnEnabled) ? `<button class="btn xs ghost" data-check-proxy="${esc(acc.id)}" title="${selText("Measure the exit IP inside this account's container and compare it with the proxy's exit IP", "Ukur IP keluar di dalam kontainer akun ini dan bandingkan dengan IP keluar proxy")}">${selText("Check IP", "Cek IP")}</button>` : ""}
         <div class="spacer"></div>
         <button class="icon-op ${acc.pinned ? "active" : ""}" data-pin-account="${esc(acc.id)}" title="${acc.pinned ? "Unpin account" : "Pin account"}">${ICO.pin}</button>
         <button class="icon-op" data-copy-cookie="${esc(acc.id)}" title="Copy Cookie (Netscape)">${ICO.cookie}</button>
@@ -1867,6 +1878,182 @@ function renderSelectBar(scope: "sidebar" | "dashboard"): string {
       <button type="button" class="btn sm" data-sel-action="done" ${accountSelectBusy ? "disabled" : ""}>${selText("Done", "Selesai")}</button>
     </div>
   `;
+}
+
+function isMacRedesign(): boolean {
+  return snapshot?.platform === "darwin";
+}
+
+let packagePreview: SkillPackagePreview | null = null;
+let packageBusy = false;
+let skillStatusFilter: "all" | "enabled" | "disabled" = "all";
+
+function packageImportPanel(): string {
+  const review = packagePreview;
+  return `<section class="panel-card mac-package-panel" data-no-i18n="1">
+    <div class="panel-card-head"><div><div class="panel-card-title">${selText("Import skill package", "Impor paket skill")}</div>
+    <div class="panel-card-desc">${selText("Keep the complete archive locally. Review and install instructions only.", "Simpan arsip lengkap secara lokal. Tinjau dan instal instruksinya saja.")}</div></div>
+    <span class="badge muted">ZIP · .skill · .plugin</span></div>
+    <div class="mac-skill-drop" id="mac-skill-drop" role="group" aria-label="Skill package import">
+      ${ICO.upload}<strong>${selText("Drop a ZIP package here", "Tarik dan lepas paket ZIP ke sini")}</strong>
+      <span class="hint-text">${selText("Maximum 64 MiB · contains SKILL.md", "Maksimal 64 MiB · berisi SKILL.md")}</span>
+      <button class="btn primary" id="mac-skill-browse" ${packageBusy ? "disabled" : ""}>${packageBusy ? selText("Checking…", "Memeriksa…") : selText("Choose package", "Pilih paket")}</button>
+    </div>
+    ${review ? `<div class="mac-package-review">
+      <div class="panel-card-head"><div><strong>${esc(review.filename)}</strong><div class="hint-text">${(review.byteCount / 1048576).toFixed(1)} MiB · ${review.fileCount} files · ${review.skills.length} skills</div></div><span class="badge warn">${selText("Review required", "Perlu ditinjau")}</span></div>
+      ${review.hasClaudeManifest ? `<div class="hint-text">${selText("Claude plugin manifest detected. Plugin commands, MCP, hooks, and scripts will not be installed or executed.", "Manifest plugin Claude terdeteksi. Perintah plugin, MCP, hook, dan script tidak akan diinstal atau dijalankan.")}</div>` : ""}
+      ${review.skills.map(sk => `<details class="mac-skill-review-item" open><summary><strong>${esc(sk.name)}</strong> · ${esc(sk.scope)}</summary><div class="hint-text">${esc(sk.path)}</div><p>${esc(sk.description)}</p><pre class="skill-preview">${esc(sk.content)}</pre>${sk.mayBeTruncated ? `<div class="hint-text">${selText("Instructions may exceed the current 6,000-character runtime limit. Full original ZIP will be retained.", "Instruksi mungkin melebihi batas runtime 6.000 karakter. ZIP asli lengkap tetap disimpan.")}</div>` : ""}</details>`).join("")}
+      <div class="hint-text">${selText("Imported skills start disabled. References and assets stay in the archive; scripts do not run and nothing is uploaded or sent automatically.", "Skill yang diimpor awalnya nonaktif. Referensi dan aset tetap di arsip; script tidak jalan dan tidak ada yang diunggah atau dikirim otomatis.")}</div>
+      <div class="field-row"><button class="btn primary" id="mac-skill-install" ${packageBusy ? "disabled" : ""}>${selText("Install disabled", "Instal nonaktif")}</button><button class="btn" id="mac-skill-cancel" ${packageBusy ? "disabled" : ""}>${selText("Cancel", "Batal")}</button></div>
+    </div>` : ""}
+  </section>`;
+}
+
+async function previewMacPackage(file?: File): Promise<void> {
+  if (!isMacRedesign() || packageBusy || appLocked) return;
+  packageBusy = true;
+  const previous = packagePreview;
+  packagePreview = null;
+  render();
+  try {
+    if (previous) await api.cancelSkillPackage(previous.token);
+    if (file) {
+      if (!/\.(zip|skill|plugin)$/i.test(file.name) || !file.size || file.size > 64 * 1024 * 1024)
+        throw new Error("Select a ZIP, .skill, or .plugin archive no larger than 64 MiB");
+      const encoded = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onerror = () => reject(new Error("Cannot read this package"));
+        reader.onload = () => {
+          const value = typeof reader.result === "string" ? reader.result : "";
+          const comma = value.indexOf(",");
+          comma < 0 ? reject(new Error("Invalid file data")) : resolve(value.slice(comma + 1));
+        };
+        reader.readAsDataURL(file);
+      });
+      if (appLocked) return;
+      packagePreview = await api.previewSkillPackage(file.name, encoded);
+    } else {
+      packagePreview = await api.previewSkillPackage();
+    }
+    if (appLocked && packagePreview) {
+      await api.cancelSkillPackage(packagePreview.token);
+      packagePreview = null;
+    }
+  } catch (err) { showToast(err instanceof Error ? err.message : String(err), true); }
+  finally { packageBusy = false; render(); }
+}
+
+function buildNotesHtml(builds: NonNullable<UpdateState["buildNotes"]>, pending: boolean): string {
+  const items = builds.map(({ build, notes }) => {
+    const { kind, text } = parseReleaseNotes(notes, resolveLang(languagePref));
+    const badge = kind === "major"
+      ? `<span class="badge warn" title="${selText("New features or changed behaviour", "Fitur baru atau perubahan cara kerja")}">Major</span>`
+      : kind === "minor"
+        ? `<span class="badge muted" title="${selText("Fixes and small improvements", "Perbaikan dan peningkatan kecil")}">Minor</span>`
+        : "";
+    return `<div class="build-notes"><div class="field-row"><strong>Build ${build}</strong>${badge}</div>${esc(text)}</div>`;
+  });
+  return `<div data-no-i18n="1"><strong>${pending ? selText("What's new", "Yang baru") : selText("In this version", "Di versi ini")}</strong></div>
+    <div class="release-notes-box" data-no-i18n="1">${items.join("")}</div>`;
+}
+
+let vpnBusy = false;
+let vpnImportError = "";
+
+function vpnShortcutTitle(): string {
+  const vpn = snapshot?.vpn;
+  return !vpn?.enabled ? selText("VPN · off", "VPN · mati")
+    : vpn.phase === "connected" ? selText("VPN · connected", "VPN · tersambung")
+    : selText("VPN · not connected, accounts blocked", "VPN · belum tersambung, akun diblokir");
+}
+
+async function changeVpn(action: () => Promise<unknown>): Promise<void> {
+  if (vpnBusy || appLocked) return;
+  vpnBusy = true;
+  render();
+  await runAction(action);
+  vpnBusy = false;
+  render();
+}
+
+/** The reason stays in the panel; a toast is gone before it can be read. */
+async function importVpn(): Promise<void> {
+  vpnImportError = "";
+  await changeVpn(async () => {
+    try {
+      await api.importVpnConfig();
+    } catch (err) {
+      vpnImportError = err instanceof Error ? err.message : String(err);
+      throw err;
+    }
+  });
+}
+
+function vpnImportErrorText(): string {
+  const reasons: Array<[string, string]> = [
+    ["not a valid WireGuard", "File ini bukan konfigurasi WireGuard yang valid."],
+    ["exactly one [Peer]", "File harus berisi tepat satu bagian [Peer]."],
+    ["key is missing or invalid", "Kunci WireGuard di file tidak ada atau salah."],
+    ["IPv4 Address is required", "File harus punya Address IPv4."],
+    ["DNS server is required", "File harus punya baris DNS, supaya nama situs tidak dicari di luar VPN."],
+    ["Endpoint must be", "Endpoint harus berisi alamat server dan port, misalnya 203.0.113.9:51820."],
+    ["AllowedIPs must", "AllowedIPs harus mencakup seluruh internet (0.0.0.0/0)."],
+    ["Choose a WireGuard .conf", "Pilih file WireGuard .conf, maksimal 64 KiB."],
+    ["ZIP archive", "Ini arsip ZIP. Buka dulu, lalu impor satu file .conf dari dalamnya."],
+    ["save the VPN configuration in Keychain", "Keychain menolak menyimpan konfigurasi."],
+  ];
+  const known = reasons.find(([en]) => vpnImportError.includes(en));
+  return selText(vpnImportError, known ? `${known[1]} (${vpnImportError})` : vpnImportError);
+}
+
+function embeddedVpnPanel(): string {
+  const vpn = snapshot?.vpn;
+  if (!snapshot || !vpn || (!vpn.available && !vpn.enabled)) return "";
+  const own = snapshot.accounts.filter((a) => (a.proxyUrl || "").trim()).length;
+  const covered = snapshot.accounts.length - own;
+  const status: Record<string, [string, string]> = {
+    off: ["muted", selText("Off", "Mati")],
+    connecting: ["warn", selText("Connecting…", "Menyambungkan…")],
+    connected: ["ok", selText("Connected", "Tersambung")],
+    waiting: ["danger", selText("No answer · accounts blocked", "Tidak ada jawaban · akun diblokir")],
+    error: ["danger", selText("Failed · accounts blocked", "Gagal · akun diblokir")],
+  };
+  const [cls, text] = status[vpn.enabled && vpn.phase === "off" ? "connecting" : vpn.phase] || status.error;
+  const off = vpnBusy ? "disabled" : "";
+  const explain = !vpn.enabled ? ""
+    : vpn.phase === "waiting" ? selText("The VPN server does not answer. Accounts stay blocked until it does. Check your internet connection, or import a new file if this one expired.", "Server VPN tidak menjawab. Akun tetap diblokir sampai server menjawab. Cek koneksi internet, atau impor file baru jika yang ini kedaluwarsa.")
+    : vpn.phase === "error" ? `${selText("Accounts stay blocked.", "Akun tetap diblokir.")} ${vpn.message || ""}`
+    : "";
+  return `<div class="panel-card mac-vpn-panel" id="vpn-settings" data-no-i18n="1">
+    <div class="panel-card-head"><div><div class="panel-card-title">${ICO.shield} VPN</div>
+    <div class="panel-card-desc">${selText("Import a WireGuard .conf file, for example from Proton VPN. No other app needed. Experimental: not yet tested for IP or DNS leaks on a real Mac.", "Impor file WireGuard .conf, misalnya dari Proton VPN. Tidak perlu aplikasi lain. Eksperimental: kebocoran IP atau DNS belum diuji di Mac sungguhan.")}</div></div>
+    <span class="badge ${cls}" id="vpn-status">${text}</span></div>
+    ${vpn.label ? `<div><strong>${esc(vpn.label)}</strong></div>` : ""}
+    ${vpnImportError ? `<div class="update-error-banner" id="vpn-import-error"><strong>${selText("Import failed", "Impor gagal")}</strong><div>${esc(vpnImportErrorText())}</div></div>` : ""}
+    ${explain ? `<div class="hint-text">${esc(explain)}</div>` : ""}
+    <div class="mac-vpn-actions">
+      ${vpn.label ? `<button class="btn ${vpn.enabled ? "" : "primary"}" id="vpn-toggle" ${off}>${vpn.enabled ? selText("Turn off", "Matikan") : selText("Turn on", "Aktifkan")}</button>` : vpn.enabled ? `<button class="btn" id="vpn-toggle" ${off}>${selText("Turn off", "Matikan")}</button>` : ""}
+      ${vpn.enabled && vpn.label && vpn.phase !== "connected" ? `<button class="btn" id="vpn-reconnect" ${off}>${selText("Reconnect", "Sambungkan ulang")}</button>` : ""}
+      ${vpn.available ? `<button class="btn ${vpn.label ? "" : "primary"}" id="vpn-import" ${off}>${ICO.upload} ${vpn.label ? selText("Replace .conf", "Ganti .conf") : selText("Import .conf", "Impor .conf")}</button>` : ""}
+      ${vpn.label && !vpn.enabled ? `<button class="btn danger" id="vpn-remove" ${off}>${selText("Remove", "Hapus")}</button>` : ""}
+    </div>
+    <div class="hint-text">${selText(
+      `Covers the pages of ${covered} account(s). ${own ? `${own} account(s) with their own proxy keep using it. ` : ""}If the VPN drops, covered pages stop loading instead of using your real IP. Voice and video calls are turned off in covered accounts because they can bypass the VPN.`,
+      `Mencakup halaman ${covered} akun. ${own ? `${own} akun dengan proxy sendiri tetap memakai proxy itu. ` : ""}Jika VPN putus, halaman yang dicakup berhenti dimuat, bukan memakai IP asli. Panggilan suara dan video dimatikan di akun yang dicakup karena bisa melewati VPN.`
+    )}</div>
+    <div class="hint-text">${selText(
+      "Not covered: app updates, backup sync, Phone Link, API and CLI agents, profile pictures in the account list, and other apps on this Mac. Turning the VPN on or off reloads covered accounts; you stay signed in, but sites may forget local preferences.",
+      "Tidak dicakup: pembaruan aplikasi, sinkronisasi cadangan, Phone Link, agen API dan CLI, foto profil di daftar akun, dan aplikasi lain di Mac ini. Menghidupkan atau mematikan VPN memuat ulang akun yang dicakup; login tetap, tetapi situs bisa lupa preferensi lokal."
+    )}</div>
+  </div>`;
+}
+
+function externalVpnPanel(): string {
+  return `<div class="panel-card mac-vpn-panel" id="external-vpn-settings" data-no-i18n="1">
+    <div class="panel-card-head"><div><div class="panel-card-title">${selText("VPN for the whole Mac", "VPN untuk seluruh Mac")}</div>
+    <div class="panel-card-desc">${selText("Optional. Uses the provider's own app; SwitchShelf does not control or check that connection.", "Opsional. Memakai aplikasi resmi penyedianya; SwitchShelf tidak mengatur atau memeriksa koneksi itu.")}</div></div></div>
+    <div class="mac-vpn-actions"><button class="btn" data-mac-vpn="proton">${selText("Open Proton VPN", "Buka Proton VPN")}</button><button class="btn" data-open-url="https://protonvpn.com/download-macos">${selText("Download", "Unduh")}</button><button class="btn" data-mac-vpn="wireguard">${selText("Open WireGuard", "Buka WireGuard")}</button><button class="btn" data-open-url="https://protonvpn.com/support/wireguard-manual-macos">${selText("Setup guide", "Panduan")}</button></div>
+  </div>`;
 }
 
 function renderSidebar(): string {
@@ -2138,8 +2325,8 @@ function renderDashboardStage(): string {
   return `
     <main class="stage">
       <div class="stage-body">
-        <div class="centered-canvas" style="max-width:1020px">
-          <div class="dash-head dash-head-row"><h2>Dashboard</h2>${!accountSelectMode ? renderSelectBar("dashboard") : ""}</div>
+        <div class="centered-canvas" style="max-width:${isMacRedesign() ? "1500" : "1020"}px">
+          <div class="dash-head dash-head-row"><h2>Dashboard</h2>${isMacRedesign() ? `<button class="btn sm" id="mac-quick-switch" title="⌘ K">${ICO.search} ${selText("Switch account", "Ganti akun")} <kbd>⌘K</kbd></button>` : ""}${!accountSelectMode ? renderSelectBar("dashboard") : ""}</div>
           ${accountSelectMode ? renderSelectBar("dashboard") : ""}
           <p class="dash-sub">${isFiltered ? `${visible.length} of ${snapshot.accounts.length} accounts · ` : `${snapshot.accounts.length} account${snapshot.accounts.length === 1 ? "" : "s"} · `}${snapshot.warmAccountIds.length} prewarmed · ${accountSelectMode ? `<span data-no-i18n="1">${selText("click a card to select or deselect it", "klik kartu untuk memilih atau membatalkan")}</span>` : "click a card's button to open it"}</p>
           ${visible.length === 0 ? `<div class="hint-text" style="padding:24px 8px;text-align:center">No matching accounts found.</div>` : `<div class="dash-grid">${cards}</div>`}
@@ -2237,7 +2424,7 @@ function renderAccountsStage(): string {
         <span class="subbar-title">${esc(acc.alias)}</span>
         ${serviceBadgeHtml(acc)}
         ${proxyBadgeHtml(acc)}
-        ${effectiveProxy(acc.proxyUrl, snapshot?.settings?.globalProxyUrl) ? `<button class="btn sm" id="btn-check-proxy" title="${selText("Measure the exit IP inside this account's container and compare it with the proxy's exit IP", "Ukur IP keluar di dalam kontainer akun ini dan bandingkan dengan IP keluar proxy")}">${selText("Check IP", "Cek IP")}</button>` : ""}
+        ${effectiveProxy(acc.proxyUrl, snapshot?.settings?.globalProxyUrl, snapshot?.settings?.vpnEnabled) ? `<button class="btn sm" id="btn-check-proxy" title="${selText("Measure the exit IP inside this account's container and compare it with the proxy's exit IP", "Ukur IP keluar di dalam kontainer akun ini dan bandingkan dengan IP keluar proxy")}">${selText("Check IP", "Cek IP")}</button>` : ""}
         <div class="spacer"></div>
         ${
           hasMultipleAccounts
@@ -2797,11 +2984,11 @@ function renderSkillsPluginsStage(): string {
     const q = skillSearch.trim().toLowerCase();
     const filtered = snapshot.skills.filter(
       (s) =>
-        !q ||
+        (!isMacRedesign() || skillStatusFilter === "all" || s.enabled === (skillStatusFilter === "enabled")) && (!q ||
         s.name.toLowerCase().includes(q) ||
         s.slug.toLowerCase().includes(q) ||
         s.description.toLowerCase().includes(q) ||
-        s.category.toLowerCase().includes(q)
+        s.category.toLowerCase().includes(q))
     );
 
     const presetChips = BUILTIN_SKILL_PRESETS.map((p, idx) => {
@@ -2831,13 +3018,14 @@ function renderSkillsPluginsStage(): string {
             </div>
             <div class="skill-preview">${esc(sk.content)}</div>
             <div class="card-actions">
-              <button class="btn xs primary" data-inject-skill="${esc(sk.id)}" title="Insert into the current Muse chat box">${ICO.send} Send to Muse</button>
+              <button class="btn xs primary" data-inject-skill="${esc(sk.id)}" ${!sk.enabled ? "disabled" : ""} title="Insert into the current Muse chat box">${ICO.send} Send to Muse</button>
               ${
                 snapshot!.groupChats.length > 0
-                  ? `<button class="btn xs" data-attach-skill-group="${esc(sk.id)}">${ICO.plus} Add to group chat</button>`
+                  ? `<button class="btn xs" data-attach-skill-group="${esc(sk.id)}" ${!sk.enabled ? "disabled" : ""}>${ICO.plus} Add to group chat</button>`
                   : ""
               }
               <div class="spacer"></div>
+              ${isMacRedesign() && sk.sourcePath?.includes("/skills/packages/") ? `<button class="btn xs" data-export-package="${esc(sk.id)}" title="Export original package">ZIP</button>` : ""}
               <button class="icon-op" data-export-skill="${esc(sk.id)}" title="Export SKILL.md">${ICO.download}</button>
               <button class="icon-op" data-edit-skill="${esc(sk.id)}" title="Edit">${ICO.edit}</button>
               <button class="icon-op danger" data-delete-skill="${esc(sk.id)}" title="Delete">${ICO.trash}</button>
@@ -2860,6 +3048,10 @@ function renderSkillsPluginsStage(): string {
           }
         </div>
         <div class="stage-body">
+          ${isMacRedesign() ? `${packageImportPanel()}<div class="field-row mac-skill-filters" data-no-i18n="1">
+          <span class="hint-text">${snapshot.skills.filter(s => s.enabled).length} ${selText("enabled", "aktif")} · ${snapshot.skills.filter(s => !s.enabled).length} ${selText("disabled", "nonaktif")}</span>
+          ${(["all", "enabled", "disabled"] as const).map(v => `<button class="btn sm ${skillStatusFilter === v ? "primary" : ""}" data-skill-status="${v}">${v === "all" ? selText("All","Semua") : v==="enabled" ? selText("Enabled","Aktif") : selText("Disabled","Nonaktif")}</button>`).join("")}
+          </div>` : ""}
           <div class="panel-card" style="margin-bottom:14px;padding:12px 14px">
             <div class="field-row" style="flex-wrap:wrap">
               <span style="font-weight:600;font-size:12.5px">Built-in presets:</span>
@@ -3206,8 +3398,7 @@ function renderSettingsStage(): string {
             </div>
           </div>
           ${noticeHtml}
-
-
+          ${isMacRedesign() ? embeddedVpnPanel() + externalVpnPanel() : ""}
           <div class="panel-card">
             <div class="panel-card-title">${bi("健康检查", "Health check")}</div>
             <div class="panel-card-desc">${bi("每个账号的登录、额度新鲜度、代理出口与自动批准模式，一眼看清哪里卡住。", "Login, quota freshness, proxy exit and auto-approve mode per account — see at a glance what is stuck.")} ${isWinPlatform() ? "WebView2" : "WKWebView"} · SwitchShelf v${esc(snapshot.appVersion)}${upd?.hasUpdate && upd.latestVersion ? ` · ${bi("有新版本", "Update available")} v${esc(upd.latestVersion)}` : upd?.status === "up_to_date" ? ` · ${bi("已是最新", "Up to date")}` : ""}</div>
@@ -3219,9 +3410,9 @@ function renderSettingsStage(): string {
                 : `${bi("额度新鲜", "Quota fresh")} · ${new Date(acc.lastSyncedAtMs || 0).toLocaleString()}`;
               const loginState = acc.authState === "authenticated" ? bi("已登录", "Logged in")
                 : acc.authState === "logged_out" ? bi("未登录", "Logged out") : bi("登录未知", "Login unknown");
-              const effPx = effectiveProxy(acc.proxyUrl, snapshot?.settings?.globalProxyUrl);
+              const effPx = effectiveProxy(acc.proxyUrl, snapshot?.settings?.globalProxyUrl, snapshot?.settings?.vpnEnabled);
               const proxyState = !effPx ? selText("Direct (no proxy)", "Langsung (tanpa proxy)")
-                : `${selText(effPx.source === "global" ? "Global proxy" : "Account proxy", effPx.source === "global" ? "Proxy global" : "Proxy akun")} · ${st ? `${st.state}${st.exitIp ? ` · ${selText("Exit IP", "IP keluar")} ${esc(st.exitIp)}` : ""} · ${esc(st.label)}` : selText("saved, not verified", "tersimpan, belum terverifikasi")}`;
+                : `${proxySourceText(effPx.source)} · ${st ? `${st.state}${st.exitIp ? ` · ${selText("Exit IP", "IP keluar")} ${esc(st.exitIp)}` : ""} · ${esc(st.label)}` : selText("saved, not verified", "tersimpan, belum terverifikasi")}`;
               const mode = autoApproveModeOf(acc);
               const svc = accountServiceInfo(acc);
               if (!svc.isMuse) {
@@ -3706,6 +3897,7 @@ function renderModal(): string {
 
   if (modal.kind === "update") {
     const upd = snapshot.updateState;
+    const devChannel = snapshot.appVersion.includes("-dev.");
     const isBusy = upd?.status === "downloading" || upd?.status === "installing" || upd?.status === "checking";
     const pct = Math.round((upd?.progress || 0) * 100);
     return `
@@ -3718,6 +3910,7 @@ function renderModal(): string {
           <div class="modal-body">
             <div class="field-row" style="flex-wrap:wrap">
               <span class="badge muted">${bi("当前", "Current")} v${esc(snapshot.appVersion)}</span>
+              ${devChannel ? '<span class="badge ok">macOS Dev · ARM64</span>' : ""}
               ${
                 upd?.latestVersion
                   ? `${ICO.arrowRight}<span class="badge ${upd.hasUpdate ? "" : "ok"}">${upd.hasUpdate ? bi("发现新版本", "New") : bi("已是最新", "Latest")} v${esc(upd.latestVersion)}</span>`
@@ -3738,15 +3931,18 @@ function renderModal(): string {
                   ? `<div class="update-error-banner">
                       <strong>⚠️ Auto-update failed (not restarted)</strong>
                       <div>${esc(upd.message || "Network connection interrupted, download incomplete")}</div>
-                      <div class="err-tip">Click "Retry auto-update" below to retry automatically via the compatibility channel; if the network is still limited, click "Go to GitHub" to download the installer manually and install it by overwriting.</div>
+                      <div class="err-tip">${devChannel ? selText("Retry when ready, or download the Dev DMG from the release page. The production app is not replaced.", "Coba lagi atau unduh DMG Dev dari halaman rilis. Aplikasi produksi tidak diganti.") : 'Click "Retry auto-update" below to retry automatically via the compatibility channel; if the network is still limited, click "Go to GitHub" to download the installer manually and install it by overwriting.'}</div>
                     </div>`
                   : `<div class="hint-text">${esc(upd?.message || bi("点击下方「检查更新」即可从 GitHub Releases 获取最新版本。", "Click Check for Updates to fetch the latest GitHub Release."))}</div>`
             }
             ${
-              upd?.releaseNotes
+              upd?.buildNotes?.length
+                ? buildNotesHtml(upd.buildNotes, upd.hasUpdate)
+                : upd?.releaseNotes
                 ? `<div class="release-notes-box" data-no-i18n="1">${esc(pickLocalizedReleaseNotes(upd.releaseNotes, resolveLang(languagePref)))}</div>`
                 : ""
             }
+            ${devChannel ? '<div class="hint-text" data-no-i18n="1">Update channel: develop/macos-redesign · GitHub pre-releases only · SHA-256 verified · Previous app retained for recovery</div>' : ""}
             <div class="toggle-row" style="border-top:1px solid var(--border);padding-top:10px;margin-top:4px">
               <div>
                 <strong>${bi("启动时自动检查更新", "Auto-check updates on launch")}</strong>
@@ -3760,8 +3956,8 @@ function renderModal(): string {
                 <span>${bi("源码与发行版都在 GitHub 仓库，问题与建议欢迎提 Issue。", "Source code and releases live in the GitHub repo; bug reports and ideas are welcome as Issues.")}</span>
               </div>
               <div class="update-repo-actions">
-                <button class="btn sm" data-open-url="${GITHUB_REPO_URL}">${ICO.github} ${bi("查看 GitHub 仓库", "View on GitHub")}</button>
-                <button class="btn xs ghost" data-open-url="${GITHUB_ISSUE_URL}">${bi("提建议 / 报 Bug", "Feedback")}</button>
+                <button class="btn sm" data-open-url="${devChannel ? "https://github.com/OwhZannn/SwitchShelf/releases" : GITHUB_REPO_URL}">${ICO.github} ${bi("查看 GitHub 仓库", "View on GitHub")}</button>
+                <button class="btn xs ghost" data-open-url="${devChannel ? "https://github.com/OwhZannn/SwitchShelf/issues/new" : GITHUB_ISSUE_URL}">${bi("提建议 / 报 Bug", "Feedback")}</button>
               </div>
             </div>
           </div>
@@ -3840,7 +4036,7 @@ function renderModal(): string {
                 const selectedVal = inPresets ? curPx : "__custom__";
                 return `
                   <select id="m-acc-proxy-select" class="input" style="margin-bottom:6px">
-                    <option value="" ${selectedVal === "" ? "selected" : ""}>${snapshot.settings?.globalProxyUrl ? `${selText("Use global proxy", "Pakai proxy global")} · ${esc(maskedProxyLabel(snapshot.settings.globalProxyUrl))} (${selText("default", "default")})` : bi("跟随系统代理 / VPN（默认）", "Follow System Proxy / VPN (Default)")}</option>
+                    <option value="" ${selectedVal === "" ? "selected" : ""}>${snapshot.settings?.vpnEnabled ? selText("Use the VPN (default)", "Pakai VPN (default)") : snapshot.settings?.globalProxyUrl ? `${selText("Use global proxy", "Pakai proxy global")} · ${esc(maskedProxyLabel(snapshot.settings.globalProxyUrl))} (${selText("default", "default")})` : bi("跟随系统代理 / VPN（默认）", "Follow System Proxy / VPN (Default)")}</option>
                     ${
                       reused.length > 0
                         ? `<optgroup label="${bi("复用已有账号代理", "Reuse Existing Account Proxy")}">
@@ -3868,7 +4064,7 @@ function renderModal(): string {
                 <button class="btn sm" id="btn-test-proxy">${bi("测试连接", "Test")}</button>
               </div>
               ${modal.proxyTestMsg ? `<div class="hint-text">${esc(modal.proxyTestMsg)}</div>` : ""}
-              <div class="hint-text">${snapshot.settings?.globalProxyUrl ? `${selText(`Blank uses the global proxy (${maskedProxyLabel(snapshot.settings.globalProxyUrl)}) from Settings; a proxy set here wins over the global one for this account only.`, `Kosong berarti memakai proxy global (${maskedProxyLabel(snapshot.settings.globalProxyUrl)}) dari Pengaturan; proxy yang diisi di sini menang atas proxy global untuk akun ini saja.`)} ` : ""}${selText("Save applies immediately — the account reloads through the new proxy (login kept, popups closed), no app restart, and its badge shows the verified exit IP. A dead proxy shows an error instead of silently using your real IP.", "Simpan langsung berlaku — akun dimuat ulang lewat proxy baru (login tetap, popup ditutup), tanpa restart aplikasi, dan badge-nya menampilkan IP keluar terverifikasi. Proxy mati menampilkan error, bukan diam-diam memakai IP aslimu.")}${snapshot?.platform === "win32" ? ` ${selText("On Windows, a proxy with username/password is routed through a local loopback relay, so authenticated HTTP/SOCKS5 proxies work in the account view too.", "Di Windows, proxy dengan username/password dilewatkan relay loopback lokal, jadi proxy HTTP/SOCKS5 terautentikasi juga jalan di tampilan akun.")}` : ""}</div>
+              <div class="hint-text">${snapshot.settings?.vpnEnabled ? `${selText("Blank uses the VPN; a proxy set here replaces the VPN for this account.", "Kosong berarti memakai VPN; proxy yang diisi di sini menggantikan VPN untuk akun ini.")} ` : snapshot.settings?.globalProxyUrl ? `${selText(`Blank uses the global proxy (${maskedProxyLabel(snapshot.settings.globalProxyUrl)}) from Settings; a proxy set here wins over the global one for this account only.`, `Kosong berarti memakai proxy global (${maskedProxyLabel(snapshot.settings.globalProxyUrl)}) dari Pengaturan; proxy yang diisi di sini menang atas proxy global untuk akun ini saja.`)} ` : ""}${selText("Save applies immediately — the account reloads through the new proxy (login kept, popups closed), no app restart, and its badge shows the verified exit IP. A dead proxy shows an error instead of silently using your real IP.", "Simpan langsung berlaku — akun dimuat ulang lewat proxy baru (login tetap, popup ditutup), tanpa restart aplikasi, dan badge-nya menampilkan IP keluar terverifikasi. Proxy mati menampilkan error, bukan diam-diam memakai IP aslimu.")}${snapshot?.platform === "win32" ? ` ${selText("On Windows, a proxy with username/password is routed through a local loopback relay, so authenticated HTTP/SOCKS5 proxies work in the account view too.", "Di Windows, proxy dengan username/password dilewatkan relay loopback lokal, jadi proxy HTTP/SOCKS5 terautentikasi juga jalan di tampilan akun.")}` : ""}</div>
             </div>
             <div class="field">
               <label>${bi("锁定时区（选填，建议与代理/VPN 所在地区一致）", "Lock Time Zone (optional, match your VPN/proxy region)")}</label>
@@ -5805,7 +6001,8 @@ function bindEvents(): void {
 
   document.getElementById("btn-top-primary-cta")?.addEventListener("click", () => {
     const sec = snapshot?.activeSection ?? "accounts";
-    if (sec === "accounts") void openAddAccountModal();
+    // The toolbar shows "Add account" in all three sections.
+    if (sec === "accounts" || sec === "dashboard" || sec === "usage") void openAddAccountModal();
     else if (sec === "groups") void openCreateGroupModal();
     else if (sec === "skills_plugins") {
       if (skillsTab === "skills") void openNewSkillModal();
@@ -6690,6 +6887,67 @@ function bindEvents(): void {
     }
   });
 
+  for (const id of ["mac-quick-switch", "mac-quick-switch-toolbar"]) {
+    document.getElementById(id)?.addEventListener("click", () => void openModal({ kind: "command_palette", query: "" }));
+  }
+  document.getElementById("mac-vpn-shortcut")?.addEventListener("click", () => {
+    void runAction(() => api.setSection("settings"));
+  });
+  document.querySelectorAll<HTMLElement>("[data-mac-vpn]").forEach(el => el.onclick = () => {
+    const provider = el.dataset.macVpn;
+    if (provider !== "proton" && provider !== "wireguard") return;
+    void runAction(() => api.openExternalVpnClient(provider), selText("Client opened — confirm connection in the VPN app", "Klien dibuka — konfirmasi koneksi di aplikasi VPN"));
+  });
+  document.getElementById("vpn-import")?.addEventListener("click", () => void importVpn());
+  document.getElementById("vpn-reconnect")?.addEventListener("click", () => void changeVpn(() => api.reconnectVpn()));
+  document.getElementById("vpn-toggle")?.addEventListener("click", () => {
+    const enable = !snapshot?.vpn?.enabled;
+    if (!enable && !confirm(selText(
+      "Turn the VPN off?\n\nAccounts without their own proxy will reload through your normal connection or the global proxy.",
+      "Matikan VPN?\n\nAkun tanpa proxy sendiri akan dimuat ulang lewat koneksi biasa atau proxy global."
+    ))) return;
+    void changeVpn(() => api.setVpnEnabled(enable));
+  });
+  document.getElementById("vpn-remove")?.addEventListener("click", () => {
+    if (!confirm(selText("Remove this VPN configuration from this Mac?", "Hapus konfigurasi VPN ini dari Mac ini?"))) return;
+    void changeVpn(() => api.removeVpnConfig());
+  });
+  document.getElementById("mac-skill-browse")?.addEventListener("click", () => void previewMacPackage());
+  const drop = document.getElementById("mac-skill-drop");
+  if (drop) {
+    drop.ondragover = e => { e.preventDefault(); if (!packageBusy) drop.classList.add("drag-active"); };
+    drop.ondragleave = () => drop.classList.remove("drag-active");
+    drop.ondrop = e => {
+      e.preventDefault(); e.stopPropagation(); drop.classList.remove("drag-active");
+      const files = e.dataTransfer?.files;
+      if (!files || files.length !== 1) { showToast("Drop exactly one package", true); return; }
+      void previewMacPackage(files[0]);
+    };
+  }
+  document.getElementById("mac-skill-cancel")?.addEventListener("click", async () => {
+    if (!packagePreview || packageBusy) return;
+    const token = packagePreview.token;
+    packagePreview = null;
+    await runAction(() => api.cancelSkillPackage(token));
+    render();
+  });
+  document.getElementById("mac-skill-install")?.addEventListener("click", async () => {
+    if (!packagePreview || packageBusy || appLocked) return;
+    const token = packagePreview.token;
+    packageBusy = true; render();
+    try {
+      const result = await runAction(() => api.installSkillPackage(token), selText("Installed disabled — enable after review", "Terinstal nonaktif — aktifkan setelah ditinjau"));
+      if (result) packagePreview = null;
+    } finally { packageBusy = false; render(); }
+  });
+  document.querySelectorAll<HTMLElement>("[data-skill-status]").forEach(el => el.onclick = () => {
+    const next = el.dataset.skillStatus;
+    if (next === "all" || next === "enabled" || next === "disabled") { skillStatusFilter = next; render(); }
+  });
+  document.querySelectorAll<HTMLElement>("[data-export-package]").forEach(el => el.onclick = () => {
+    void runAction(() => api.exportSkillPackage(el.dataset.exportPackage!));
+  });
+
   document.getElementById("btn-new-skill")?.addEventListener("click", () => void openNewSkillModal());
   document.getElementById("btn-import-skill-md")?.addEventListener("click", () => {
     void runAction(() => api.importSkillMarkdownFiles());
@@ -6722,7 +6980,7 @@ function bindEvents(): void {
   document.querySelectorAll<HTMLElement>("[data-inject-skill]").forEach((el) => {
     el.onclick = () => {
       const sk = snapshot?.skills.find((s) => s.id === el.dataset.injectSkill);
-      if (!sk) return;
+      if (!sk || !sk.enabled) return;
       void runAction(async () => {
         await api.setSection("accounts");
         const res = await api.injectTextToActiveMuse(sk.content, false);

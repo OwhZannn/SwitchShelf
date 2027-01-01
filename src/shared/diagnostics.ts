@@ -140,9 +140,11 @@ export function buildRedactedDiagnostics(params: {
     proxy: describeProxyShape(acc.proxyUrl),
     // Effective route after global-proxy inheritance; shape only,
     // credentials never leave describeProxyShape.
-    proxySource: effectiveProxy(acc.proxyUrl, st?.globalProxyUrl)?.source ?? null,
+    proxySource: effectiveProxy(acc.proxyUrl, st?.globalProxyUrl, st?.vpnEnabled)?.source ?? null,
     effectiveProxy: describeProxyShape(
-      effectiveProxy(acc.proxyUrl, st?.globalProxyUrl)?.url
+      st?.vpnEnabled && !(acc.proxyUrl || "").trim()
+        ? null // the VPN's local address is not a user proxy
+        : effectiveProxy(acc.proxyUrl, st?.globalProxyUrl)?.url
     ),
   }));
 

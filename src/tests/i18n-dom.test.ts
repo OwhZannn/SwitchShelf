@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { pickLocalizedReleaseNotes, translateEnToId, translateZhToEn } from "../renderer/i18n-dom";
+import { parseReleaseNotes, pickLocalizedReleaseNotes, translateEnToId, translateZhToEn } from "../renderer/i18n-dom";
 
 test("translateZhToEn translates core Settings, Sidebar, and dynamic quota strings", () => {
   assert.equal(translateZhToEn("软件更新与自动升级"), "Software Updates");
@@ -42,4 +42,11 @@ test("pickLocalizedReleaseNotes prefers Indonesian, falls back to English", () =
   assert.equal(pickLocalizedReleaseNotes(notes, "id-ID"), "Halo");
   assert.equal(pickLocalizedReleaseNotes("## English\nHello", "id-ID"), "Hello");
   assert.equal(pickLocalizedReleaseNotes(notes, "en-US"), "Hello");
+});
+
+test("parseReleaseNotes reads the update type in both languages", () => {
+  const notes = "## English\r\nType: Major\r\n\r\nNew\r\n- VPN\r\n\r\n## Bahasa Indonesia\r\nJenis: Major\r\n\r\nBaru\r\n- VPN\r\n\r\n## Build\r\nCommit abc";
+  assert.deepEqual(parseReleaseNotes(notes, "en-US"), { kind: "major", text: "New\r\n- VPN" });
+  assert.deepEqual(parseReleaseNotes(notes, "id-ID"), { kind: "major", text: "Baru\r\n- VPN" });
+  assert.deepEqual(parseReleaseNotes("Plain old notes", "id-ID"), { kind: null, text: "Plain old notes" });
 });

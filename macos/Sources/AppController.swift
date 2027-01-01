@@ -21,6 +21,7 @@ private func isSafeExternalHttpUrl(_ url: URL) -> Bool {
 
 private let SIDEBAR_WIDTH: CGFloat = 284
 private let TOP_BAR_HEIGHT: CGFloat = 44
+private let MAC_TOP_BAR_HEIGHT: CGFloat = 84 // synchronized with the two-row macOS renderer
 private let ACCOUNT_SUBBAR_HEIGHT: CGFloat = 78 // 44px main subbar + 34px quick-prompt bar
 private let SPLIT_HEADER_HEIGHT: CGFloat = 32
 private let SPLIT_DIVIDER_WIDTH: CGFloat = 6
@@ -79,7 +80,7 @@ final class WarmMuseView: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownlo
   private var activeDownloads: [ObjectIdentifier: (id: String, url: URL)] = [:]
   weak var controller: AppController?
 
-  init(accountId: String, account: MuseAccountRecord, effectiveProxyUrl: String?, frame: NSRect, controller: AppController) {
+  init(accountId: String, account: MuseAccountRecord, effectiveProxyUrl: String?, viaVpn: Bool, frame: NSRect, controller: AppController) {
     self.accountId = accountId
     self.controller = controller
     // Effective route actually built: own proxy, else the desktop
@@ -103,6 +104,7 @@ final class WarmMuseView: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownlo
     cfg.preferences.isElementFullscreenEnabled = true
     cfg.mediaTypesRequiringUserActionForPlayback = []
     let ucc = WKUserContentController()
+    if viaVpn { ucc.addUserScript(vpnWebRtcBlockScript()) }
     if let tz = account.timezone, !tz.isEmpty {
       ucc.addUserScript(WKUserScript(source: MuseScripts.timezoneOverrideJs(tz), injectionTime: .atDocumentStart, forMainFrameOnly: false))
     }
@@ -548,7 +550,7 @@ private final class MobileMirrorView: NSObject, WKNavigationDelegate {
   var lastUsedMs: Int64 = nowMs()
   var openedSpacesOnce: Bool = false
 
-  init(accountId: String, account: MuseAccountRecord, effectiveProxyUrl: String?, frame: NSRect) {
+  init(accountId: String, account: MuseAccountRecord, effectiveProxyUrl: String?, viaVpn: Bool, frame: NSRect) {
     self.accountId = accountId
     self.appliedProxyUrl = effectiveProxyUrl
     self.appliedDataStoreId = account.effectiveDataStoreId
@@ -560,6 +562,7 @@ private final class MobileMirrorView: NSObject, WKNavigationDelegate {
     cfg.preferences.javaScriptCanOpenWindowsAutomatically = true
     cfg.mediaTypesRequiringUserActionForPlayback = []
     let ucc = WKUserContentController()
+    if viaVpn { ucc.addUserScript(vpnWebRtcBlockScript()) }
     if let tz = account.timezone, !tz.isEmpty {
       ucc.addUserScript(WKUserScript(source: MuseScripts.timezoneOverrideJs(tz), injectionTime: .atDocumentStart, forMainFrameOnly: false))
     }
@@ -578,6 +581,11 @@ private final class MobileMirrorView: NSObject, WKNavigationDelegate {
   func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
     ready = true
   }
+}
+
+@MainActor
+private func vpnWebRtcBlockScript() -> WKUserScript {
+  WKUserScript(source: vpnWebRtcBlockJs, injectionTime: .atDocumentStart, forMainFrameOnly: false)
 }
 
 /// One-shot exit-IP probe: loads api.ipify.org in a throwaway web
@@ -655,7 +663,22 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
   private let userDataDir: URL
   private let storeUrl: URL
   private let skillsDir: URL
+  private struct PendingSkillPackage {
+    let token: String
+    let filename: String
+    let bytes: Data
+    let skills: [SkillRecord]
+  }
+  private var pendingSkillPackage: PendingSkillPackage?
+  private var packagePreviewInFlight = false
+  private var developmentBuild: Bool { Bundle.main.bundleIdentifier?.hasSuffix(".dev") == true }
   private var store: MuseStoreFile
+  private let vpn = VpnTunnel(helper: Bundle.main.url(forAuxiliaryExecutable: "vpn-helper"))
+  private var lastVpnPhase = "off"
+  private var vpnChangeInFlight = false
+  /// Accounts whose login could not be moved off a container that may still
+  /// use the old route. They stay closed until the app restarts.
+  private var vpnBlockedAccounts: Set<String> = []
   private let usageTracker: UsageTracker
 
   private var activeSection: String = "dashboard"
@@ -719,7 +742,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
 
   override init() {
     let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
-    self.userDataDir = appSupport.appendingPathComponent("MuseSwitcher", isDirectory: true)
+    let dev = Bundle.main.bundleIdentifier?.hasSuffix(".dev") == true
+    self.userDataDir = appSupport.appendingPathComponent(dev ? "MuseSwitcher-Development" : "MuseSwitcher", isDirectory: true)
     self.storeUrl = userDataDir.appendingPathComponent("muse-switcher-store.json")
     self.skillsDir = userDataDir.appendingPathComponent("skills", isDirectory: true)
     try? FileManager.default.createDirectory(at: skillsDir, withIntermediateDirectories: true)
@@ -743,8 +767,12 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
     startTimers()
     setupRelayService()
 
+    vpn.onChange = { [weak self] in self?.vpnPhaseChanged() }
     if let accId = activeAccountId {
       Task { @MainActor in
+        // Until the tunnel answers, accounts have a closed local address as
+        // their only route; waiting just avoids a failed first page.
+        if store.settings.vpnEnabled { await connectVpn() }
         _ = try? await ensureAccountView(accId, foreground: true)
         layoutWebViews()
       }
@@ -789,6 +817,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
     updateCheckTimer?.invalidate()
     downloadProgressTimer?.invalidate()
     relayService?.stop()
+    vpn.onChange = nil
+    vpn.stop()
     if let mon = mouseDownMonitor {
       NSEvent.removeMonitor(mon)
       mouseDownMonitor = nil
@@ -951,12 +981,14 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
   }
 
   private func currentAppVersion() -> String {
-    (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "1.1.0"
+    let base = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "1.1.0"
+    if developmentBuild, let build = devBuildNumber() { return "\(base)-dev.\(build)" }
+    return base
   }
 
   @discardableResult
   func performUpdateCheck(silent: Bool) async -> ManagerSnapshot {
-    if updateState.status == "downloading" || updateState.status == "installing" {
+    if updateState.status == "downloading" || updateState.status == "installing" || updateState.status == "checking" {
       return makeSnapshot()
     }
     let ver = currentAppVersion()
@@ -965,7 +997,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
     updateState.message = "Checking GitHub for the latest version…"
     emitSnapshot()
 
-    let res = await fetchLatestGithubRelease(currentVersion: ver)
+    let res = developmentBuild ? await fetchDevGithubRelease(currentBuild: devBuildNumber(), currentVersion: ver) : await fetchLatestGithubRelease(currentVersion: ver)
     updateState = res
     if !silent {
       if res.hasUpdate {
@@ -985,7 +1017,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
     guard updateState.hasUpdate, let dlUrl = updateState.downloadUrl, !dlUrl.isEmpty else {
       throw AppError("No new version is available to install automatically. Check for updates first")
     }
-    guard updateState.status != "downloading" && updateState.status != "installing" else {
+    guard updateState.status != "downloading" && updateState.status != "installing" && updateState.status != "checking" else {
       return makeSnapshot()
     }
 
@@ -998,12 +1030,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
     emitSnapshot()
 
     do {
-      let prepared = try await downloadAndPrepareAutoUpdate(
-        downloadUrl: dlUrl,
-        expectedSize: expectedSize,
-        expectedSha256: expectedSha,
-        currentVersion: ver
-      ) { [weak self] status, progress, msg in
+      let progressHandler: @Sendable (String, Double, String) -> Void = { [weak self] status, progress, msg in
         Task { @MainActor [weak self] in
           guard let self else { return }
           self.updateState.status = status
@@ -1013,6 +1040,13 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
         }
       }
 
+      let prepared: (scriptArgs: [String], targetAppPath: String)
+      if developmentBuild {
+        prepared = try await prepareDevAutoUpdate(state: updateState, currentBuild: devBuildNumber(), currentVersion: ver, onProgress: progressHandler)
+      } else {
+        prepared = try await downloadAndPrepareAutoUpdate(downloadUrl: dlUrl, expectedSize: expectedSize, expectedSha256: expectedSha, currentVersion: ver, onProgress: progressHandler)
+      }
+
       updateState.status = "installing"
       updateState.progress = 1.0
       updateState.message = "Replacing with the new version and restarting automatically…"
@@ -1020,7 +1054,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
       let snap = makeSnapshot()
       emitSnapshot(snap)
 
-      try spawnSwapAndRelaunchHelper(scriptArgs: prepared.scriptArgs)
+      if developmentBuild { try spawnDevSwapAndRelaunchHelper(scriptArgs: prepared.scriptArgs) }
+      else { try spawnSwapAndRelaunchHelper(scriptArgs: prepared.scriptArgs) }
       DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) { [weak self] in
         self?.quitApp()
       }
@@ -1438,7 +1473,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
       store.accounts.first(where: { $0.id == id })?.isMuse
     } ?? true
     let subbarH: CGFloat = activeIsMuse ? ACCOUNT_SUBBAR_HEIGHT : (ACCOUNT_SUBBAR_HEIGHT - 34)
-    let topInset: CGFloat = miniMode ? TOP_BAR_HEIGHT : (TOP_BAR_HEIGHT + subbarH)
+    let topInset: CGFloat = miniMode ? TOP_BAR_HEIGHT : (MAC_TOP_BAR_HEIGHT + subbarH)
     let w = max(200, bounds.width - leftW)
     let h = max(200, bounds.height - topInset)
     // AppKit origin is bottom-left: y = 0, height = bounds.height - topInset
@@ -1672,7 +1707,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
       updateState: updateState,
       downloads: downloadItems,
       relayState: relayState,
-      autoApproveLog: store.autoApproveLog
+      autoApproveLog: store.autoApproveLog,
+      vpn: VpnState(
+        available: vpn.helper != nil, label: store.settings.vpnLabel, enabled: store.settings.vpnEnabled,
+        phase: vpn.phase, message: vpn.message)
     )
   }
 
@@ -1698,13 +1736,15 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
   /// while its label still matches the saved proxy; otherwise the
   /// state is derived (open view = "on", cold = "saved") so the badge
   /// can never claim an old proxy is active.
-  /// Effective proxy for an account: its own if set, else the
-  /// desktop global proxy if set, else nil (direct/system — the
-  /// pre-global-proxy behaviour). Account always wins.
+  /// Effective proxy for an account: its own if set, else the imported
+  /// VPN if turned on (connected or not: a stopped tunnel is a closed
+  /// address, never a reason to go direct), else the desktop global proxy
+  /// if set, else nil (direct/system). Account always wins.
   func effectiveProxyUrl(for acc: MuseAccountRecord) -> String? {
     if let own = acc.proxyUrl, !own.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
       return own
     }
+    if store.settings.vpnEnabled { return vpn.proxyUrl }
     if let global = store.settings.globalProxyUrl,
        !global.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
       return global
@@ -1712,12 +1752,13 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
     return nil
   }
 
-  /// "account" | "global" | nil — which proxy is in effect, for the
+  /// "account" | "vpn" | "global" | nil — which proxy is in effect, for the
   /// badge/health/Check-IP source label.
   func proxySource(for acc: MuseAccountRecord) -> String? {
     if let own = acc.proxyUrl, !own.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
       return "account"
     }
+    if store.settings.vpnEnabled { return "vpn" }
     if let global = store.settings.globalProxyUrl,
        !global.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
       return "global"
@@ -1726,23 +1767,33 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
   }
 
   private func proxySourceLabel(for acc: MuseAccountRecord) -> String {
-    proxySource(for: acc) == "global" ? "Global proxy" : "Account proxy"
+    switch proxySource(for: acc) {
+    case "vpn": return "VPN"
+    case "global": return "Global proxy"
+    default: return "Account proxy"
+    }
+  }
+
+  private func routeLabel(for acc: MuseAccountRecord) -> String {
+    proxySource(for: acc) == "vpn" ? "WireGuard" : maskedProxyLabel(effectiveProxyUrl(for: acc))
   }
 
   private func isProxyErrorMessage(_ msg: String) -> Bool {
-    msg.hasPrefix("Proxy") || msg.hasPrefix("Global proxy") || msg.hasPrefix("Account proxy")
+    msg.hasPrefix("Proxy") || msg.hasPrefix("Global proxy") || msg.hasPrefix("Account proxy") || msg.hasPrefix("VPN")
   }
 
   private func proxyFixHint(for acc: MuseAccountRecord) -> String {
-    proxySource(for: acc) == "global"
-      ? "Fix or clear it in Settings → Global proxy."
-      : "Fix it in Configure."
+    switch proxySource(for: acc) {
+    case "vpn": return "Reconnect or turn it off in Settings → VPN."
+    case "global": return "Fix or clear it in Settings → Global proxy."
+    default: return "Fix it in Configure."
+    }
   }
 
   private func currentProxyStates() -> [AccountProxyState] {
     store.accounts.compactMap { acc -> AccountProxyState? in
-      guard let proxyUrl = effectiveProxyUrl(for: acc) else { return nil }
-      let label = maskedProxyLabel(proxyUrl)
+      guard effectiveProxyUrl(for: acc) != nil else { return nil }
+      let label = routeLabel(for: acc)
       let source = proxySource(for: acc)
       if let entry = warmPool[acc.id], !entry.proxyConfigOk {
         return AccountProxyState(
@@ -1762,13 +1813,13 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
 
   private func setProxyState(_ accountId: String, state: String, exitIp: String? = nil, message: String? = nil) {
     guard let acc = store.accounts.first(where: { $0.id == accountId }),
-          let proxyUrl = effectiveProxyUrl(for: acc) else {
+          effectiveProxyUrl(for: acc) != nil else {
       proxyStateByAccount.removeValue(forKey: accountId)
       return
     }
     proxyStateByAccount[accountId] = AccountProxyState(
       accountId: accountId, state: state, source: proxySource(for: acc),
-      label: maskedProxyLabel(proxyUrl),
+      label: routeLabel(for: acc),
       exitIp: exitIp, message: message)
   }
 
@@ -1829,6 +1880,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
       let copied = await newStore.httpCookieStore.allCookies()
       if copied.isEmpty {
         try? await WKWebsiteDataStore.remove(forIdentifier: newUuid)
+        if proxySource(for: acc) == "vpn" {
+          vpnBlockedAccounts.insert(accountId)
+          teardownAccountViews(accountId)
+        }
         return false
       }
     }
@@ -1841,24 +1896,159 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
     return true
   }
 
+  private func accountsWithoutOwnProxy() -> [MuseAccountRecord] {
+    store.accounts.filter { ($0.proxyUrl ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+  }
+
+  /// Moves every account without its own proxy to the route that now applies
+  /// (global proxy, VPN or direct). Accounts with their own proxy keep their
+  /// route and their open views.
+  private func reloadInheritedRoutes(name: String, beforeReopen: (() async -> Void)? = nil) async {
+    let affected = accountsWithoutOwnProxy()
+    let reopenIds = affected.filter {
+      warmPool[$0.id] != nil || mobileMirrorPool[$0.id] != nil
+        || activeAccountId == $0.id || splitSecondaryAccountId == $0.id
+        || $0.autoApproveOn
+    }.map(\.id)
+    for acc in affected {
+      proxyStateByAccount.removeValue(forKey: acc.id)
+      if let err = accountErrors[acc.id], isProxyErrorMessage(err) {
+        accountErrors.removeValue(forKey: acc.id)
+      }
+      if reopenIds.contains(acc.id), effectiveProxyUrl(for: acc) != nil {
+        setProxyState(acc.id, state: "applying", message: "Applying \(name) and reloading the account…")
+      }
+    }
+    emitSnapshot()
+    // With the VPN on, nothing may keep loading over the old route meanwhile.
+    if store.settings.vpnEnabled { for acc in affected { teardownAccountViews(acc.id) } }
+    // Rotate every affected account to a fresh data store (login
+    // cookies copied) so no account keeps the old route from
+    // WebKit's per-host cache — same reason as an account proxy
+    // Save. Open/warm accounts are then rebuilt immediately and
+    // proven with the exit-IP check; cold accounts pick the new
+    // route up on next open from the rotated store.
+    for acc in affected {
+      let rotated = await rotateDataStoreForProxyChange(acc.id)
+      if !rotated {
+        let blocked = vpnBlockedAccounts.contains(acc.id)
+        let msg = "\(name) saved, but \"\(acc.alias)\" login cookies could not be moved to a fresh container, so "
+          + (blocked ? "the account stays closed until SwitchShelf restarts." : "its open page may keep the old route until the app restarts.")
+        accountErrors[acc.id] = msg
+        setProxyState(acc.id, state: "error", message: msg)
+      }
+    }
+    await beforeReopen?()
+    for accId in reopenIds {
+      let foreground = activeAccountId == accId || splitSecondaryAccountId == accId
+      _ = try? await ensureAccountView(accId, foreground: foreground)
+      if let acc = store.accounts.first(where: { $0.id == accId }), warmPool[accId] != nil,
+         effectiveProxyUrl(for: acc) != nil, !store.settings.vpnEnabled || vpn.phase == "connected" {
+        Task { @MainActor [weak self] in
+          guard let self else { return }
+          await self.verifyProxyExit(accId, announce: false)
+        }
+      }
+    }
+    layoutWebViews()
+  }
+
+  // MARK: - Imported VPN
+
+  /// Starts the tunnel from the saved configuration. Any failure leaves the
+  /// VPN turned on and the accounts blocked; it never opens another route.
+  private func connectVpn() async {
+    do {
+      let config = try await Task.detached { try VpnConfigStore.load() }.value
+      guard store.settings.vpnEnabled, !isQuitting else { return }
+      try vpn.start(config: config)
+      _ = await vpn.waitUntilConnected(seconds: 12)
+    } catch {
+      if store.settings.vpnEnabled { vpn.fail(error.localizedDescription) }
+    }
+  }
+
+  private func vpnPhaseChanged() {
+    let previous = lastVpnPhase
+    lastVpnPhase = vpn.phase
+    emitSnapshot()
+    guard vpn.phase == "connected", previous != "connected", !vpnChangeInFlight else { return }
+    // Pages that failed while the tunnel was down load again by themselves.
+    for acc in accountsWithoutOwnProxy() {
+      guard let entry = warmPool[acc.id], let err = accountErrors[acc.id], isProxyErrorMessage(err) else { continue }
+      accountErrors.removeValue(forKey: acc.id)
+      entry.webView.load(URLRequest(url: entry.homeURL))
+    }
+  }
+
+  private func importVpnConfig() async throws {
+    guard let helper = vpn.helper else { throw AppError("This build does not include the VPN component") }
+    let panel = NSOpenPanel()
+    panel.title = "Import WireGuard configuration"
+    panel.message = "Choose a .conf file from a VPN provider you trust, such as Proton VPN."
+    panel.canChooseFiles = true
+    panel.canChooseDirectories = false
+    panel.allowsMultipleSelection = false
+    // Any file can be picked: downloads are often renamed (".conf.txt"), and
+    // the content check below is what decides.
+    guard panel.runModal() == .OK, let url = panel.url else { return }
+    let info = try url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
+    if url.pathExtension.lowercased() == "zip" {
+      throw AppError("This is a ZIP archive. Open it first, then import one .conf file from it.")
+    }
+    guard info.isRegularFile == true, let size = info.fileSize, size > 0, size <= 64 * 1024
+    else { throw AppError("Choose a WireGuard .conf file (maximum 64 KiB)") }
+    let config = try Data(contentsOf: url)
+    try await VpnTunnel.check(config, helper: helper)
+    try await Task.detached { try VpnConfigStore.save(config) }.value
+    store.settings.vpnLabel = String(url.lastPathComponent
+      .replacingOccurrences(of: #"(\.(conf|txt))+$"#, with: "", options: [.regularExpression, .caseInsensitive]).prefix(60))
+    StorePersistence.saveAtomic(store, to: storeUrl)
+    if store.settings.vpnEnabled { await connectVpn() }
+  }
+
+  private func setVpnEnabled(_ enabled: Bool) async throws {
+    guard enabled != store.settings.vpnEnabled else { return }
+    if enabled {
+      guard vpn.helper != nil, store.settings.vpnLabel != nil else { throw AppError("Import a WireGuard .conf file first") }
+      // Nothing changes unless the configuration can actually be read.
+      _ = try await Task.detached { try VpnConfigStore.load() }.value
+    }
+    vpnChangeInFlight = true
+    defer { vpnChangeInFlight = false }
+    store.settings.vpnEnabled = enabled
+    do { try StorePersistence.saveAtomicChecked(store, to: storeUrl) }
+    catch {
+      store.settings.vpnEnabled = !enabled
+      throw AppError("The VPN setting could not be saved; nothing was changed")
+    }
+    if enabled {
+      await reloadInheritedRoutes(name: "VPN") { await self.connectVpn() }
+    } else {
+      vpn.stop()
+      vpnBlockedAccounts.removeAll()
+      await reloadInheritedRoutes(name: "Connection")
+    }
+  }
+
   func noteProxyPageLoaded(_ accountId: String) {
     guard let acc = store.accounts.first(where: { $0.id == accountId }),
-          let proxyUrl = effectiveProxyUrl(for: acc) else { return }
+          effectiveProxyUrl(for: acc) != nil else { return }
     if let err = accountErrors[accountId], isProxyErrorMessage(err) {
       accountErrors.removeValue(forKey: accountId)
     }
     // Only downgrade an error/applying state; a verified "active"
     // (with exit IP) stays until the next check.
     let cur = proxyStateByAccount[accountId]
-    if cur == nil || cur?.state == "error" || cur?.state == "applying" || cur?.label != maskedProxyLabel(proxyUrl) {
+    if cur == nil || cur?.state == "error" || cur?.state == "applying" || cur?.label != routeLabel(for: acc) {
       setProxyState(accountId, state: "on")
     }
   }
 
   func noteProxyNavigationFailure(_ accountId: String, error: Error) {
     guard let acc = store.accounts.first(where: { $0.id == accountId }),
-          let proxyUrl = effectiveProxyUrl(for: acc) else { return }
-    let label = maskedProxyLabel(proxyUrl)
+          effectiveProxyUrl(for: acc) != nil else { return }
+    let label = routeLabel(for: acc)
     let msg = "\(proxySourceLabel(for: acc)) error · \(label) — the page failed to load (\(error.localizedDescription)). The account is NOT falling back to your real IP. \(proxyFixHint(for: acc))"
     accountErrors[accountId] = msg
     setProxyState(accountId, state: "error", message: msg)
@@ -1886,7 +2076,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
       return ProxyExitResult(ok: false, state: "error", label: "", exitIp: nil, expectedIp: nil,
                              message: "Account not found")
     }
-    let label = maskedProxyLabel(effectiveProxyUrl(for: acc))
+    let label = routeLabel(for: acc)
     let source = proxySource(for: acc)
     let srcLabel = proxySourceLabel(for: acc)
     guard let proxyUrl = effectiveProxyUrl(for: acc) else {
@@ -1986,6 +2176,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
     clearBeforeImport: Bool = false
   ) async throws -> WarmMuseView {
     guard var acc = store.accounts.first(where: { $0.id == accountId }) else { throw AppError("Account not found") }
+    guard !vpnBlockedAccounts.contains(accountId) else {
+      throw AppError("Blocked to protect your IP: restart SwitchShelf to open \"\(acc.alias)\" through the VPN.")
+    }
     if let existing = warmPool[accountId], initialCookies == nil {
       if existing.appliedProxyUrl == effectiveProxyUrl(for: acc)
           && existing.appliedDataStoreId == acc.effectiveDataStoreId
@@ -2002,6 +2195,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
       // (see rotateDataStoreForProxyChange), anything else rebuilds.
       if existing.appliedProxyUrl != effectiveProxyUrl(for: acc) {
         await rotateDataStoreForProxyChange(accountId)
+        guard !vpnBlockedAccounts.contains(accountId) else {
+          throw AppError("Blocked to protect your IP: restart SwitchShelf to open \"\(acc.alias)\" through the VPN.")
+        }
         acc = store.accounts.first(where: { $0.id == accountId }) ?? acc
       } else {
         teardownAccountViews(accountId)
@@ -2016,7 +2212,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
         removeWarmEntry(oldest.accountId)
       }
     }
-    let entry = WarmMuseView(accountId: accountId, account: acc, effectiveProxyUrl: effectiveProxyUrl(for: acc), frame: currentStageFrame(), controller: self)
+    let entry = WarmMuseView(accountId: accountId, account: acc, effectiveProxyUrl: effectiveProxyUrl(for: acc), viaVpn: proxySource(for: acc) == "vpn", frame: currentStageFrame(), controller: self)
     warmPool[accountId] = entry
     entry.webView.isHidden = false
     if foreground {
@@ -2431,7 +2627,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
   /// Syncs a cold (not in warmPool) Muse account via a short-lived off-screen hidden WKWebView
   /// sharing that account's isolated WKWebsiteDataStore + proxy, so ALL accounts show live quota/email/avatar!
   private func syncColdAccountInBackground(_ accountId: String) async {
-    guard warmPool[accountId] == nil,
+    guard warmPool[accountId] == nil, !vpnBlockedAccounts.contains(accountId),
           let acc = store.accounts.first(where: { $0.id == accountId }),
           acc.isMuse, acc.authState != "logged_out" else { return }
 
@@ -2446,6 +2642,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
     let cfg = WKWebViewConfiguration()
     cfg.websiteDataStore = ds
     let ucc = WKUserContentController()
+    if proxySource(for: acc) == "vpn" { ucc.addUserScript(vpnWebRtcBlockScript()) }
     if let tz = acc.timezone, !tz.isEmpty {
       ucc.addUserScript(WKUserScript(source: MuseScripts.timezoneOverrideJs(tz), injectionTime: .atDocumentStart, forMainFrameOnly: false))
     }
@@ -2544,6 +2741,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
       let ds = self.accountDataStore(for: acc)
       let cfg = WKWebViewConfiguration()
       cfg.websiteDataStore = ds
+      if self.proxySource(for: acc) == "vpn" { cfg.userContentController.addUserScript(vpnWebRtcBlockScript()) }
       let tempWv = WKWebView(frame: NSRect(x: -2000, y: -2000, width: 800, height: 600), configuration: cfg)
       tempWv.isHidden = true
       tempWv.customUserAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15"
@@ -3226,7 +3424,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
           setProxyState(id, state: "applying", message: "Applying proxy and reloading the account…")
           notice = store.accounts[idx].proxyUrl != nil
             ? "Account proxy saved for \"\(alias)\" (\(maskedProxyLabel(eff))) — reloading the account through it now; no app restart needed. Checking the exit IP inside the account…"
-            : "Account proxy cleared for \"\(alias)\" — now using the global proxy (\(maskedProxyLabel(eff))); reloading the account through it now. Checking the exit IP inside the account…"
+            : "Account proxy cleared for \"\(alias)\" — now using \(proxySource(for: store.accounts[idx]) == "vpn" ? "the VPN" : "the global proxy (\(maskedProxyLabel(eff)))"); reloading the account through it now. Checking the exit IP inside the account…"
         } else {
           proxyStateByAccount.removeValue(forKey: id)
           notice = "Proxy cleared for \"\(alias)\" — reloading the account on your normal connection now; no app restart needed."
@@ -3964,6 +4162,149 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
       await syncPluginsToAllViews()
       return try toJsonObj(persistAndEmit())
 
+    case "openExternalVpnClient":
+      let provider = args.first as? String ?? ""
+      let identifiers: [String]
+      switch provider {
+      case "proton": identifiers = ["ch.protonvpn.mac", "ch.protonvpn.mac.app"]
+      case "wireguard": identifiers = ["com.wireguard.macos"]
+      default: throw AppError("Unknown VPN provider")
+      }
+      guard let url = identifiers.compactMap({ NSWorkspace.shared.urlForApplication(withBundleIdentifier: $0) }).first
+      else { throw AppError("VPN client not installed. Use the official download or setup guide.") }
+      let configuration = NSWorkspace.OpenConfiguration()
+      configuration.activates = true
+      _ = try await NSWorkspace.shared.openApplication(at: url, configuration: configuration)
+      return ["opened": true, "connectionVerified": false]
+
+    case "importVpnConfig", "setVpnEnabled", "reconnectVpn", "removeVpnConfig":
+      guard !vpnChangeInFlight else { throw AppError("The VPN is still changing; try again in a moment") }
+      switch method {
+      case "importVpnConfig":
+        try await importVpnConfig()
+      case "setVpnEnabled":
+        guard let enabled = args.first as? Bool else { throw AppError("Missing VPN setting") }
+        try await setVpnEnabled(enabled)
+      case "reconnectVpn":
+        guard store.settings.vpnEnabled else { throw AppError("The VPN is turned off") }
+        await connectVpn()
+      default:
+        guard !store.settings.vpnEnabled else { throw AppError("Turn the VPN off before removing its configuration") }
+        try await Task.detached { try VpnConfigStore.remove() }.value
+        store.settings.vpnLabel = nil
+      }
+      return try toJsonObj(persistAndEmit())
+
+    case "previewSkillPackage":
+      guard !packagePreviewInFlight else { throw AppError("A package is already being checked") }
+      packagePreviewInFlight = true
+      pendingSkillPackage = nil
+      defer { packagePreviewInFlight = false }
+      let filename: String
+      let bytes: Data
+      if args.count >= 2, let name = args[0] as? String, let encoded = args[1] as? String {
+        guard encoded.utf8.count <= (SkillArchive.maxArchiveBytes + 2) / 3 * 4,
+              let decoded = Data(base64Encoded: encoded), decoded.count <= SkillArchive.maxArchiveBytes
+        else { throw AppError("Invalid or oversized package; maximum 64 MiB") }
+        filename = String(URL(fileURLWithPath: name).lastPathComponent.prefix(180))
+        bytes = decoded
+      } else {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.allowedContentTypes = [.zip] + ["skill", "plugin"].compactMap { UTType(filenameExtension: $0) }
+        guard panel.runModal() == .OK, let url = panel.url else { return NSNull() }
+        guard let size = try url.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey]).fileSize,
+              size <= SkillArchive.maxArchiveBytes,
+              try url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true
+        else { throw AppError("Select a regular ZIP file no larger than 64 MiB") }
+        filename = String(url.lastPathComponent.prefix(180))
+        bytes = try Data(contentsOf: url)
+        guard bytes.count <= SkillArchive.maxArchiveBytes else { throw AppError("Package exceeds 64 MiB") }
+      }
+      let inspected = try await Task.detached(priority: .userInitiated) { try SkillArchive.inspect(bytes) }.value
+      var records: [SkillRecord] = []
+      var previews: [[String: Any]] = []
+      for item in inspected.skills {
+        if item.markdown.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("---") {
+          let lines = item.markdown.trimmingCharacters(in: .whitespacesAndNewlines).components(separatedBy: .newlines)
+          guard lines.dropFirst().contains(where: { $0.trimmingCharacters(in: .whitespaces) == "---" })
+          else { throw AppError("Malformed SKILL.md front matter") }
+        }
+        let fallback = URL(fileURLWithPath: item.path).deletingLastPathComponent().lastPathComponent
+        var record = try parseSkillMarkdown(item.markdown, fallbackName: fallback.isEmpty ? "Imported skill" : fallback)
+        record.enabled = false
+        records.append(record)
+        previews.append(["name": record.name, "description": record.description, "content": record.content,
+                         "path": item.path, "mayBeTruncated": item.markdown.count > 6000, "scope": record.scope])
+      }
+      let token = UUID().uuidString
+      pendingSkillPackage = PendingSkillPackage(token: token, filename: filename, bytes: bytes, skills: records)
+      return ["token": token, "filename": filename, "fileCount": inspected.entries.filter { !$0.directory }.count,
+              "byteCount": bytes.count, "hasClaudeManifest": inspected.hasClaudeManifest, "skills": previews] as [String: Any]
+
+    case "cancelSkillPackage":
+      if let token = args.first as? String, pendingSkillPackage?.token == token { pendingSkillPackage = nil }
+      return ["cancelled": true]
+
+    case "installSkillPackage":
+      guard let token = args.first as? String, let pending = pendingSkillPackage, token == pending.token
+      else { throw AppError("The review expired; import the package again") }
+      guard store.skills.count + pending.skills.count <= 1000 else { throw AppError("Skill library limit reached") }
+      let folder = skillsDir.appendingPathComponent("packages", isDirectory: true)
+      try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+      let dest = folder.appendingPathComponent(UUID().uuidString + ".zip")
+      try pending.bytes.write(to: dest, options: .atomic)
+      do {
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: dest.path)
+      } catch { try? FileManager.default.removeItem(at: dest); throw error }
+      var used = Set(store.skills.map { $0.slug.lowercased() })
+      var added: [SkillRecord] = []
+      for var skill in pending.skills {
+        let base = skill.slug
+        var suffix = 2
+        while used.contains(skill.slug.lowercased()) {
+          let tail = "-\(suffix)"
+          skill.slug = String(base.prefix(max(1, 32 - tail.count))) + tail
+          suffix += 1
+        }
+        used.insert(skill.slug.lowercased())
+        skill.enabled = false
+        skill.sourcePath = dest.path
+        added.append(skill)
+      }
+      let previousSkills = store.skills
+      store.skills.insert(contentsOf: added, at: 0)
+      do { try StorePersistence.saveAtomicChecked(store, to: storeUrl) }
+      catch {
+        store.skills = previousSkills
+        try? FileManager.default.removeItem(at: dest)
+        throw AppError("Could not save the skill library; package installation rolled back")
+      }
+      pendingSkillPackage = nil
+      notice = "Imported \(added.count) skill(s) disabled. Original ZIP retained; scripts and assets are not executed."
+      await syncPluginsToAllViews()
+      let savedSnapshot = makeSnapshot()
+      emitSnapshot(savedSnapshot)
+      return try toJsonObj(savedSnapshot)
+
+    case "exportSkillPackage":
+      guard let id = args.first as? String, let source = store.skills.first(where: { $0.id == id })?.sourcePath
+      else { throw AppError("This skill has no original package") }
+      let folder = skillsDir.appendingPathComponent("packages", isDirectory: true).standardizedFileURL
+      let url = URL(fileURLWithPath: source).standardizedFileURL
+      guard SkillArchive.isRetainedPackage(url, in: folder)
+      else { throw AppError("This skill has no retained ZIP package") }
+      let data = try Data(contentsOf: url)
+      _ = try SkillArchive.entries(in: data)
+      let panel = NSSavePanel()
+      panel.nameFieldStringValue = "switchshelf-skill-package.zip"
+      panel.allowedContentTypes = [.zip]
+      guard panel.runModal() == .OK, let target = panel.url else { return ["savedPath": NSNull()] }
+      try data.write(to: target, options: .atomic)
+      return ["savedPath": target.path]
+
     case "importSkillMarkdownFiles":
       let panel = NSOpenPanel()
       panel.allowsMultipleSelection = true
@@ -4018,7 +4359,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
 
     case "attachSkillToGroup":
       guard let sid = args.first as? String, args.count > 1, let gid = args[1] as? String,
-            let sk = store.skills.first(where: { $0.id == sid }),
+            let sk = store.skills.first(where: { $0.id == sid && $0.enabled }),
             let idx = store.groupChats.firstIndex(where: { $0.id == gid }) else { throw AppError("Skill or group chat not found") }
       if let sIdx = store.groupChats[idx].sharedSkills.firstIndex(where: { $0.name == sk.name }) {
         store.groupChats[idx].sharedSkills[sIdx].content = sk.content
@@ -4228,58 +4569,19 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
       if let acu = p["autoCheckUpdates"] as? Bool { store.settings.autoCheckUpdates = acu }
       if let globalProxyPatch, globalProxyPatch != store.settings.globalProxyUrl {
         store.settings.globalProxyUrl = globalProxyPatch
-        // Only accounts without their own proxy are affected; own-
-        // proxy accounts keep their route and their open views.
-        let affected = store.accounts.filter {
-          ($0.proxyUrl ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        }
-        let reopenIds = affected.filter {
-          warmPool[$0.id] != nil || mobileMirrorPool[$0.id] != nil
-            || activeAccountId == $0.id || splitSecondaryAccountId == $0.id
-            || $0.autoApproveOn
-        }.map(\.id)
-        for acc in affected {
-          proxyStateByAccount.removeValue(forKey: acc.id)
-          if let err = accountErrors[acc.id], isProxyErrorMessage(err) {
-            accountErrors.removeValue(forKey: acc.id)
-          }
-          if reopenIds.contains(acc.id), effectiveProxyUrl(for: acc) != nil {
-            setProxyState(acc.id, state: "applying",
-                          message: "Applying global proxy and reloading the account…")
-          }
-        }
-        if let gp = globalProxyPatch {
-          notice = "Global proxy saved (\(maskedProxyLabel(gp))) — \(affected.count) account(s) without their own proxy now use it; open accounts are reloading through it, accounts with their own proxy are untouched."
+        let count = accountsWithoutOwnProxy().count
+        if store.settings.vpnEnabled {
+          // The VPN outranks the global proxy: nothing to reload now.
+          notice = "Global proxy saved. It applies when the VPN is turned off."
         } else {
-          notice = "Global proxy cleared — \(affected.count) account(s) without their own proxy are back to direct / system; open accounts are reloading."
-        }
-        StorePersistence.saveAtomic(store, to: storeUrl)
-        emitSnapshot()
-        // Rotate every affected account to a fresh data store (login
-        // cookies copied) so no account keeps the old route from
-        // WebKit's per-host cache — same reason as an account proxy
-        // Save. Open/warm accounts are then rebuilt immediately and
-        // proven with the exit-IP check; cold accounts pick the new
-        // route up on next open from the rotated store.
-        for acc in affected {
-          let rotated = await rotateDataStoreForProxyChange(acc.id)
-          if !rotated {
-            let msg = "Global proxy saved, but \"\(acc.alias)\" login cookies could not be moved to a fresh container, so its open page may keep the old route until the app restarts."
-            accountErrors[acc.id] = msg
-            setProxyState(acc.id, state: "error", message: msg)
+          if let gp = globalProxyPatch {
+            notice = "Global proxy saved (\(maskedProxyLabel(gp))) — \(count) account(s) without their own proxy now use it; open accounts are reloading through it, accounts with their own proxy are untouched."
+          } else {
+            notice = "Global proxy cleared — \(count) account(s) without their own proxy are back to direct / system; open accounts are reloading."
           }
+          StorePersistence.saveAtomic(store, to: storeUrl)
+          await reloadInheritedRoutes(name: "Global proxy")
         }
-        for accId in reopenIds {
-          let foreground = activeAccountId == accId || splitSecondaryAccountId == accId
-          _ = try? await ensureAccountView(accId, foreground: foreground)
-          if globalProxyPatch != nil, warmPool[accId] != nil {
-            Task { @MainActor [weak self] in
-              guard let self else { return }
-              await self.verifyProxyExit(accId, announce: false)
-            }
-          }
-        }
-        layoutWebViews()
       }
       restartSilentSyncTimer()
       restartUpdateCheckTimer()
@@ -6302,7 +6604,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
         victim.webView.removeFromSuperview()
         mobileMirrorPool.removeValue(forKey: victim.accountId)
       }
-      entry = MobileMirrorView(accountId: accId, account: acc, effectiveProxyUrl: effectiveProxyUrl(for: acc), frame: NSRect(x: 0, y: 0, width: mirrorW, height: mirrorH))
+      entry = MobileMirrorView(accountId: accId, account: acc, effectiveProxyUrl: effectiveProxyUrl(for: acc), viaVpn: proxySource(for: acc) == "vpn", frame: NSRect(x: 0, y: 0, width: mirrorW, height: mirrorH))
       mobileMirrorPool[accId] = entry
       mobileMirrorContainer?.addSubview(entry.webView)
     }
