@@ -22,12 +22,13 @@ echo "[3/4] Compiling native macOS Swift binary..."
 rm -rf "$APP_DIR"
 mkdir -p "$MACOS_DIR" "$RES_DIR/ui" "$RES_DIR/mobile"
 
-ARCH="$(uname -m)"
-if [ "$ARCH" = "x86_64" ]; then
-  SWIFT_TARGET="x86_64-apple-macosx14.0"
-else
-  SWIFT_TARGET="arm64-apple-macosx14.0"
-fi
+# The native architecture remains the default. CI can explicitly cross-build
+# arm64 on an Intel Mac with the full Apple SDK and Xcode toolchain.
+ARCH="${SWITCHSHELF_TARGET_ARCH:-$(uname -m)}"
+case "$ARCH" in
+  x86_64|arm64) SWIFT_TARGET="$ARCH-apple-macosx14.0" ;;
+  *) echo "Unsupported macOS target architecture: $ARCH" >&2; exit 1 ;;
+esac
 
 swiftc -O \
   -target "$SWIFT_TARGET" \
