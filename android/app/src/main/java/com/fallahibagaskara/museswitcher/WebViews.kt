@@ -2,6 +2,7 @@ package com.fallahibagaskara.museswitcher
 
 import android.annotation.SuppressLint
 import android.app.AlertDialog
+import android.app.ActivityManager
 import android.content.ContentValues
 import android.content.Context
 import android.app.DownloadManager
@@ -386,6 +387,8 @@ class WebViewManager(
     // changes, and group turns with differing proxies are serialised
     // by GroupEngine's permit. [loadedProxyKey] is the route each
     // account's live page was loaded under; no entry = not loaded.
+    /** False while a requested VPN is not verified: nothing may load. */
+    var networkPermission: (MuseAccount) -> Boolean = { true }
     private val loadedProxyKey = mutableMapOf<String, String>()
     private val proxyAuthAttempts = mutableMapOf<String, Int>()
     /** Last verified exit IP per account, with the route it was for. */
@@ -463,14 +466,14 @@ class WebViewManager(
     /** The owning activity is going away: no page may outlive it. */
     fun shutdown() {
         ProxyRoute.unregister(this)
-        webViews.keys.toList().forEach { discard(it) }
+        close()
     }
 
     /** True when [accountId]'s live page was loaded under its own route. */
     fun proxyRouteReady(accountId: String): Boolean {
         val account = store.account(accountId) ?: return false
         val key = effectiveProxyKey(account)
-        return ProxyRoute.appliedKey == key && loadedProxyKey[accountId] == key
+        return networkPermission(account) && ProxyRoute.appliedKey == key && loadedProxyKey[accountId] == key
     }
 
     /**
@@ -491,7 +494,9 @@ class WebViewManager(
         } else if (effective.invalidAccount) {
             Log.d(NAV_TAG, "decision=account-proxy-invalid")
         }
-        effective.takeIf { stillWanted() }
+        effective.takeIf {
+            stillWanted() && store.account(account.id) != null && networkPermission(account)
+        }
     }
 
     /**
@@ -742,7 +747,7 @@ class WebViewManager(
             if (webViews[account.id] !== view) return@launch
             ready.add(account.id)
             val key = effectiveProxyKey(account)
-            if (!routeOk || ProxyRoute.appliedKey != key) {
+            if (!routeOk || ProxyRoute.appliedKey != key || !networkPermission(account)) {
                 toastOnMain(proxyApplyFailedMessage(account))
             } else if (loadedProxyKey[account.id] == null) {
                 loadedProxyKey[account.id] = key
@@ -962,6 +967,10 @@ class WebViewManager(
                 "Fix or clear it in Settings first.")
             return
         }
+        if (store.account(accountId)?.let { networkPermission(it) } == false) {
+            toast("Download failed: the VPN is not verified. Reconnect it first.")
+            return
+        }
         val proxySettings = effective?.settings
         if (proxySettings != null) {
             // DownloadManager is a system process: it would fetch
@@ -970,9 +979,31 @@ class WebViewManager(
             // real IP with the account's cookies attached. Fetch
             // it ourselves through the proxy instead. (Chat
             // attachments are blob: and already travel in-page.)
-            startProxiedDownload(
+            val password = ProxyPasswordCrypto.decrypt(proxySettings.passwordCipher)
+            startInAppDownload(
                 accountId, url, userAgent, fileName, mime, directory,
-                proxySettings, effective.source ?: ProxySource.ACCOUNT)
+                if (effective.source == ProxySource.GLOBAL) "via the global proxy"
+                else "via this account's proxy"
+            ) { target, headers ->
+                openProxiedConnection(target, proxySettings, password, "GET", headers)
+            }
+            return
+        }
+        if (VpnController.protectionRequested(context)) {
+            // The VPN covers this app only, so DownloadManager would go
+            // around it too. Fetch it here, on the VPN network itself:
+            // if the tunnel drops, the download fails.
+            startInAppDownload(
+                accountId, url, userAgent, fileName, mime, directory, "via the VPN"
+            ) { target, headers ->
+                val network = VpnController.get(context).verifiedNetwork()
+                    ?: throw java.io.IOException("VPN is not verified")
+                (network.openConnection(target) as HttpURLConnection).apply {
+                    connectTimeout = 15_000
+                    readTimeout = 30_000
+                    headers.forEach { (name, value) -> setRequestProperty(name, value) }
+                }
+            }
             return
         }
         try {
@@ -1017,19 +1048,19 @@ class WebViewManager(
     // permission this app deliberately does not ask for).
 
     /**
-     * Non-blob download for a proxied account, streamed through the
-     * account's proxy into the same Download destination the blob
-     * path uses. Cookies come from this account's profile only.
+     * Non-blob download that must not leave by DownloadManager (proxied
+     * account, or VPN), streamed through [open] into the same Download
+     * destination the blob path uses. [via] names the route in messages. Cookies come from this account's profile only.
      */
-    private fun startProxiedDownload(
+    private fun startInAppDownload(
         accountId: String,
         url: String,
         userAgent: String?,
         fileName: String,
         mimeType: String?,
         directory: String,
-        settings: AccountProxySettings,
-        source: ProxySource = ProxySource.ACCOUNT
+        via: String,
+        open: (URL, Map<String, String>) -> HttpURLConnection
     ) {
         val session = BlobSession(
             token = UUID.randomUUID().toString(),
@@ -1038,12 +1069,7 @@ class WebViewManager(
         )
         session.fileName = session.fallbackName
         synchronized(blobSessions) { blobSessions[session.token] = session }
-        toastOnMain(
-            if (source == ProxySource.GLOBAL) {
-                "Downloading ${session.fileName} via the global proxy\u2026"
-            } else {
-                "Downloading ${session.fileName} via this account's proxy\u2026"
-            })
+        toastOnMain("Downloading ${session.fileName} $via\u2026")
         scope.launch(Dispatchers.IO) {
             try {
                 val headers = mutableMapOf<String, String>()
@@ -1052,9 +1078,7 @@ class WebViewManager(
                     profile(accountId).cookieManager.getCookie(url)
                 } catch (e: Exception) { null }
                 if (!cookies.isNullOrEmpty()) headers["Cookie"] = cookies
-                val password = ProxyPasswordCrypto.decrypt(settings.passwordCipher)
-                val connection = openProxiedConnection(
-                    URL(url), settings, password, "GET", headers)
+                val connection = open(URL(url), headers)
                 try {
                     val code = connection.responseCode
                     if (code !in 200..299) {
@@ -1095,13 +1119,8 @@ class WebViewManager(
                     session,
                     if (e.message == "too large") {
                         "File is too large to download in-app. Open the chat on desktop to save it."
-                    } else if (source == ProxySource.GLOBAL) {
-                        "Download failed via the global proxy: " +
-                            (e.message ?: e.javaClass.simpleName)
-                    } else {
-                        "Download failed via this account's proxy: " +
-                            (e.message ?: e.javaClass.simpleName)
-                    })
+                    } else "Download failed $via: " +
+                        (e.message ?: e.javaClass.simpleName))
             }
         }
     }
@@ -1528,11 +1547,24 @@ class WebViewManager(
 
     private fun evictIfNeeded(keep: String) {
         val protectedSet = protectedIds() + keep
-        while (webViews.size > MAX_CACHED) {
+        val lowRam = context.getSystemService(ActivityManager::class.java)?.isLowRamDevice == true
+        val budget = if (lowRam) 2 else MAX_CACHED
+        while (webViews.size > budget) {
             val victim = webViews.keys.filter { it !in protectedSet }
                 .minByOrNull { lastUsed[it] ?: 0L } ?: return
             discard(victim)
         }
+    }
+
+    /** Retain only active/protected views under memory pressure. */
+    fun trimStandby() {
+        val keep = protectedIds()
+        webViews.keys.toList().filter { it !in keep }.forEach(::discard)
+    }
+
+    /** Closes every page; the logins are untouched. */
+    fun close() {
+        webViews.keys.toList().forEach(::discard)
     }
 
     /** Drops the WebView from memory; the profile (the login) is untouched. */
@@ -1830,7 +1862,7 @@ class WebViewManager(
             val username = settings?.username
             val attempts = (proxyAuthAttempts[accountId] ?: 0) + 1
             proxyAuthAttempts[accountId] = attempts
-            if (settings != null && settings.isActive &&
+            if (proxyRouteReady(accountId) && settings != null && settings.isActive &&
                 settings.type == ProxyType.HTTP &&
                 !username.isNullOrEmpty() &&
                 host != null && host.equals(settings.host, ignoreCase = true) &&
@@ -2059,7 +2091,7 @@ class QuotaService(
                 is String -> v.trim().trim('%').toDoubleOrNull()
                 else -> null
             } ?: return null
-            return if (n.isFinite()) n.roundToInt().coerceIn(0, 100) else null
+            return if (n.isFinite() && n in 0.0..100.0) n.roundToInt() else null
         }
         val planLabel = text("planLabel") ?: return null
         val now = System.currentTimeMillis()
@@ -2159,6 +2191,9 @@ object ProxyRoute {
         val effective = wanted()
         when {
             effective == null || effective.invalid -> null
+            // A lost key must not silently become an unauthenticated proxy.
+            effective.settings?.hasPassword == true &&
+                ProxyPasswordCrypto.decrypt(effective.settings.passwordCipher) == null -> null
             WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE) ->
                 RouteSwitch.Target(effective.key) { override(effective) }
             // Direct accounts still work; a wanted proxy honestly

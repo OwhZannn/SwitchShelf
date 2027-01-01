@@ -1,0 +1,47 @@
+name: Android redesign development check
+
+on:
+  push:
+    branches: ['develop/android-redesign']
+    paths:
+      - 'android/**'
+      - '.github/workflows/android-redesign-check.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-redesign-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    if: github.ref == 'refs/heads/develop/android-redesign'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Static source and logic verification
+        run: python3 android/tools/verify.py
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: 'platform-tools platforms;android-35 build-tools;35.0.0'
+      - name: Compile and run JVM tests
+        working-directory: android
+        run: |
+          chmod +x gradlew
+          ./gradlew :app:testDebugUnitTest :app:assembleDebug --stacktrace
+      - name: Upload isolated development APK
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: SwitchShelf-Android-dev
+          path: android/app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
+          retention-days: 7

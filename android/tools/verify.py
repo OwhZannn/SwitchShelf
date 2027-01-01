@@ -22,12 +22,14 @@ check(f"{len(xmls)} XML files parse", True)
 adapter = json.loads((ROOT/"app/src/main/assets/adapter.json").read_text())
 check("adapter.json parses, 41 transient words", len(adapter["transientStatusWords"]) == 41)
 man = (ROOT/"app/src/main/AndroidManifest.xml").read_text()
-check("manifest: minimal permissions (INTERNET + opt-in background auto-approve + update install)",
+check("manifest: expected permissions including VPN network state",
       all(s in man for s in ("INTERNET", "FOREGROUND_SERVICE",
           "FOREGROUND_SERVICE_SPECIAL_USE", "POST_NOTIFICATIONS",
           "REQUEST_IGNORE_BATTERY_OPTIMIZATIONS",
-          "REQUEST_INSTALL_PACKAGES"))
-      and man.count("uses-permission") == 6
+          "REQUEST_INSTALL_PACKAGES", "ACCESS_NETWORK_STATE"))
+      and man.count("uses-permission") == 7
+      and "android.permission.BIND_VPN_SERVICE" in man
+      and "android.net.VpnService.SUPPORTS_ALWAYS_ON" in man
       and ".AutoApproveService" in man
       and 'foregroundServiceType="specialUse"' in man)
 check("manifest: launcher MainActivity, no backup", ".MainActivity" in man and 'allowBackup="false"' in man)
@@ -45,7 +47,11 @@ check("applicationId switchshelf, label SwitchShelf, namespace kept",
       'applicationId = "com.fallahibagaskara.switchshelf"' in gradle
       and 'namespace = "com.fallahibagaskara.museswitcher"' in gradle
       and 'android:label="SwitchShelf"' in man)
-check("deps only webkit+coroutines", gradle.count("implementation(") == 2)
+check("pinned webkit + coroutines + official WireGuard dependency",
+      gradle.count("implementation(") == 3 and
+      'implementation("com.wireguard.android:tunnel:1.0.20260102")' in gradle)
+check("isolated debug APK and local unit tests",
+      'applicationIdSuffix = ".dev"' in gradle and 'testImplementation("junit:junit:4.13.2")' in gradle)
 
 # ---------- JS syntax ----------
 for js in sorted((ROOT/"app/src/main/assets").glob("*.js")):
@@ -505,12 +511,11 @@ check("tabs: bottom bar Akun/Monitor/+/Sesi/Pengaturan, tab roots only",
           'tab("⚙", "Settings", Screen.Settings)',
           "show(Screen.AddAccount)",
           "shell.addView(bottomTabBar(s)")))
-check("akun: header Online + refresh, Semua/Aktif chips, update chip",
+check("akun: saved sessions + refresh, All/Active/Muse chips, update chip",
       all(x in main_kt for x in (
-          '"Online \\u00b7 $loggedIn accounts"', 'ui.chip("All"',
-          'ui.chip("Active"', "accountFilterActiveOnly",
-          '"⬇ Update v${info.version} available"',
-          'ui.textButton("Manage")')))
+          '"$loggedIn saved sessions"', 'ui.chip("All"',
+          'ui.chip("Active"', 'ui.chip("Muse"', "accountFilterActiveOnly",
+          '"⬇ Update v${info.version} available"', 'ui.textButton("Manage")')))
 check("akun: big colour swipe card, badges, two quota rows, indicator",
       all(x in main_kt for x in (
           "ui.colorCard(inner, acc.colorHex)",
@@ -518,22 +523,20 @@ check("akun: big colour swipe card, badges, two quota rows, indicator",
           "quotaRowsOnColor(acc, darkText)",
           "refreshIndicator()", "advanceDeck(step)",
           "setOnLongClickListener { show(Screen.AccountDetail(acc.id)); true }")))
-check("akun: search in place + Semua Kartu grid two quota, tap/long-press",
+check("akun: compact responsive 3x3 grid, search repacks matches, detail tap",
       all(x in main_kt for x in (
           '"Search accounts by name or email"', "applyAccountSearch()",
-          "card.visibility = if (match) View.VISIBLE else View.GONE",
           'ui.title("All cards", 20f)', "gridQuotaLines(acc)",
-          "index % 2 == 0", '"No accounts match')))
-check("akun: grid cell height WRAP (MATCH_PARENT collapses to 0), X only with text",
-      "ViewGroup.LayoutParams.WRAP_CONTENT, 1f" in main_kt
-      and "ViewGroup.LayoutParams.MATCH_PARENT, 1f" not in main_kt
+          "accountGridColumns()", "matches.take(9)", "displayed.chunked(columns)",
+          "else show(Screen.AccountDetail(acc.id))", '"No accounts match')))
+check("akun: grid cells wrap height and final row padded",
+      "LinearLayout.LayoutParams(0, ui.wrap, 1f)" in main_kt
+      and "repeat(columns - chunk.size)" in main_kt
       and "clearSearchBtn.visibility" in main_kt)
-check("quota: two rows everywhere, never merged",
-      all(x in main_kt for x in (
-          '"Free plan", false',
-          'addRow("Additional tokens", false',
-          'snap.extraLabel ?: "Additional tokens"'))
-      and "Weekly" not in main_kt)
+check("quota: details remain separate; grid uses only validated weighted total",
+      all(x in main_kt for x in ('"Free plan", false', 'addRow("Additional tokens", false',
+          'snap.extraLabel ?: "Additional tokens"', "snapshot?.totalRemainingPercent",
+          '"Total unavailable"')) and "Weekly" not in main_kt)
 check("monitor: sorted by Free plan, two rows, auto-approve + bg + log",
       all(x in main_kt for x in (
           "private fun monitorScreen(): View",
@@ -585,9 +588,11 @@ check("brand: desktop logo in header, no R.* drawable",
       '"brand_logo", "drawable", packageName' in main_kt
       and (ROOT/"app/src/main/res/drawable-nodpi/brand_logo.png").exists()
       and (ROOT/"app/src/main/res/mipmap-xxxhdpi/ic_launcher_foreground.png").exists())
-check("quick switch: Dashboard first, then accounts",
-      'listOf("Dashboard") + store.accounts.map' in main_kt
-      and "store.accounts[which - 1].id" in main_kt)
+check("quick switch: searchable bottom sheet, stable account IDs and route readiness",
+      all(x in main_kt for x in ("private fun quickSwitch(currentId: String)",
+          "setGravity(Gravity.BOTTOM)", "accounts.chunked(columns)",
+          "store.account(acc.id) != null", "webViews.prepareProxyFor(acc, wanted)",
+          "navigationGeneration == generation", "webViews.proxyRouteReady(id)")))
 
 # ---------- encrypted backup (.musebackup, desktop format) ----------
 enc_kt = (ROOT/"app/src/main/java/com/fallahibagaskara/museswitcher"
@@ -761,7 +766,7 @@ check("add account picker: presets + custom URL field",
       and "serviceId = serviceId, homeUrl = homeUrl" in main_kt)
 check("webview loads homeUrl, home button homeUrl",
       "view.loadUrl(account.homeUrl)" in _webviews_kt
-      and "webViews.onRoute(acc) { it.loadUrl(acc.homeUrl) }" in main_kt
+      and "?.loadUrl(acc.homeUrl)" in main_kt
       and "loadUrl(WebViewManager.MUSE_URL)" not in main_kt)
 check("navigation in-app = service host + auth hosts, exact-or-subdomain",
       "fun isInAppHost(account: MuseAccount?, host: String?)" in _webviews_kt
@@ -855,7 +860,7 @@ check("global proxy: effective route in WebViews, invalid fails closed",
           "GlobalProxyStore.effective(context, account)",
           "effective.invalidGlobal", "decision=global-proxy-invalid",
           "fun onGlobalProxyChanged(accounts: List<MuseAccount>)",
-          "loadedProxyKey.remove(acc.id)",
+          "ProxyRoute.onSettingsChanged(",
           "suspend fun checkExitIp(",
           "https://api.ipify.org?format=json",
           "via the global proxy"))
@@ -892,6 +897,40 @@ check("global proxy: EN/ID wording in L10n dictionary + templates",
           '"Check IP" to "Cek IP"',
           "Proxy global tersimpan", "Proxy global dihapus",
           "Kosong atau mati berarti memakai proxy global")))
+
+# ---------- redesign safeguards (structural checks, not device proof) ----------
+quota_kt = (ROOT/"app/src/main/java/com/fallahibagaskara/museswitcher/QuotaTotals.kt").read_text()
+check("weighted quota rejects mismatched units and missing balances",
+      all(x in quota_kt for x in ("plan == null", "additional == null",
+          "plan.unit != additional.unit", "remaining <= capacity", "remaining / capacity")))
+skill_kt = (ROOT/"app/src/main/java/com/fallahibagaskara/museswitcher/SkillRegistry.kt").read_text()
+check("skill registry atomic schema, bounded input and explicit eligibility",
+      all(x in skill_kt for x in ("AtomicFile", "schemaVersion", "MAX_IMPORT_BYTES",
+          "CodingErrorAction.REPORT", "enabled && when", "targetId == accountId",
+          "targetId == groupId", "loadFailed")))
+check("skill import defaults disabled; insertion requires explicit review",
+      all(x in main_kt for x in ("enabled = imported == null", "skillRegistry.uniqueSlug",
+          'setPositiveButton(L10n.tr("Add to draft"))', "latest.eligible(accountId, groupId)",
+          "JSONObject.quote(draft)", "generation != navigationGeneration")))
+_route_kt = (ROOT/"app/src/main/java/com/fallahibagaskara/museswitcher/RouteSwitch.kt").read_text()
+vpn_kt = (ROOT/"app/src/main/java/com/fallahibagaskara/museswitcher/VpnController.kt").read_text()
+check("VPN: debug-only backend, dedicated Keystore, package restriction, real handshake",
+      all(x in vpn_kt for x in ("BuildConfig.DEBUG", "GoBackend(context)",
+          "IncludedApplications", "getIncludedApplications() == setOf(context.packageName)",
+          "AndroidKeyStore", "AES/GCM/NoPadding", "latestHandshakeEpochMillis",
+          "NetworkCapabilities.TRANSPORT_VPN", "requireTunnel()")))
+check("route transitions serialized and background WebViews never use shared fallback",
+      all(x in _webviews_kt for x in ("switch.switchTo", "networkPermission(account)"))
+      and all(x in _route_kt for x in ("mutex.withLock", "closeOffRoute(wanted.key)",
+          "closeOffRoute(null)"))
+      and "ProxyRoute.register(this)" in _webviews_kt
+      and "ProxyRoute.register(this)" in _service_kt
+      and "check(WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE))" in _service_kt)
+check("VPN: account downloads never go around it through DownloadManager",
+      "VpnController.protectionRequested(context)" in _webviews_kt
+      and "verifiedNetwork()" in _webviews_kt
+      and _webviews_kt.index("VpnController.protectionRequested(context)")
+          < _webviews_kt.index("DownloadManager.Request(uri)"))
 
 print(f"\n{len(fails)} failure(s)")
 sys.exit(1 if fails else 0)

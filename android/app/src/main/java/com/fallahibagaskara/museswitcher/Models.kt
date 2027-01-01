@@ -637,8 +637,19 @@ data class QuotaSnapshot(
     var extraValue: String? = null,
     var extraSubtext: String? = null,
     var extraUsedPercent: Int? = null,
-    var checkedAt: Long = System.currentTimeMillis()
+    var checkedAt: Long = System.currentTimeMillis(),
+    // New optional fields; legacy snapshots intentionally remain unknown.
+    val planBalance: QuotaTotals.Balance? = null,
+    val additionalBalance: QuotaTotals.Balance? = null
 ) {
+    val totalRemainingPercent: Int? get() = QuotaTotals.remainingPercent(planBalance, additionalBalance)
+    fun isStale(now: Long = System.currentTimeMillis()): Boolean =
+        checkedAt <= 0L || checkedAt > now || now - checkedAt > 30 * 60 * 1000L
+
+    private fun balanceJson(balance: QuotaTotals.Balance): JSONObject = JSONObject().apply {
+        put("remaining", balance.remaining); put("capacity", balance.capacity); put("unit", balance.unit)
+    }
+
     val planRemainingPercent: Int? get() = planUsedPercent?.let { (100 - it).coerceIn(0, 100) }
     val extraRemainingPercent: Int? get() = extraUsedPercent?.let { (100 - it).coerceIn(0, 100) }
 
@@ -652,20 +663,33 @@ data class QuotaSnapshot(
         extraSubtext?.let { o.put("extraSubtext", it) }
         extraUsedPercent?.let { o.put("extraUsedPercent", it) }
         o.put("checkedAt", checkedAt)
+        planBalance?.takeIf { it.valid() }?.let { o.put("planBalance", balanceJson(it)) }
+        additionalBalance?.takeIf { it.valid() }?.let { o.put("additionalBalance", balanceJson(it)) }
         return o
     }
 
     companion object {
+        private fun balance(o: JSONObject?): QuotaTotals.Balance? {
+            if (o == null) return null
+            val remaining = o.opt("remaining") as? Number ?: return null
+            val capacity = o.opt("capacity") as? Number ?: return null
+            val unit = o.opt("unit") as? String ?: return null
+            return QuotaTotals.Balance(remaining.toDouble(), capacity.toDouble(), unit)
+                .takeIf { it.valid() }
+        }
+
         fun fromJson(o: JSONObject): QuotaSnapshot = QuotaSnapshot(
             planLabel = o.optString("planLabel"),
             planValue = o.optString("planValue"),
             planSubtext = o.optString("planSubtext").ifEmpty { null },
-            planUsedPercent = if (o.has("planUsedPercent")) o.optInt("planUsedPercent") else null,
+            planUsedPercent = (o.opt("planUsedPercent") as? Number)?.toInt()?.takeIf { it in 0..100 },
             extraLabel = o.optString("extraLabel").ifEmpty { null },
             extraValue = o.optString("extraValue").ifEmpty { null },
             extraSubtext = o.optString("extraSubtext").ifEmpty { null },
-            extraUsedPercent = if (o.has("extraUsedPercent")) o.optInt("extraUsedPercent") else null,
-            checkedAt = o.optLong("checkedAt", 0L)
+            extraUsedPercent = (o.opt("extraUsedPercent") as? Number)?.toInt()?.takeIf { it in 0..100 },
+            checkedAt = o.optLong("checkedAt", 0L),
+            planBalance = balance(o.optJSONObject("planBalance")),
+            additionalBalance = balance(o.optJSONObject("additionalBalance"))
         )
     }
 }
