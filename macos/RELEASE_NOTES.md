@@ -1,21 +1,13 @@
 ## English
-Type: Major
+Type: Minor
 
-New
-- Import a WireGuard .conf directly in Settings → VPN. No other VPN app needed. Experimental. First included in build 5001.
-- This window now lists what changed in each build and whether the update is major or minor.
-
-Improved
-- More WireGuard files can be imported: servers given by name, "Exclude private IPs" lists, and files renamed to .conf.txt.
-- If a VPN file cannot be imported, the reason stays visible in the VPN panel.
+Fixed
+- The account bar in Workspace no longer overlaps in narrow windows. Badges stay on one line and buttons shrink to icons; hover to see their names.
+- The skill picker no longer covers the quick prompts.
 
 ## Bahasa Indonesia
-Jenis: Major
+Jenis: Minor
 
-Baru
-- Impor file WireGuard .conf langsung di Pengaturan → VPN. Tidak perlu aplikasi VPN lain. Eksperimental. Pertama kali ada di build 5001.
-- Jendela ini sekarang menampilkan perubahan tiap build dan apakah pembaruannya major atau minor.
-
-Lebih baik
-- Lebih banyak file WireGuard bisa diimpor: server berupa nama, daftar "Exclude private IPs", dan file yang berubah nama jadi .conf.txt.
-- Jika file VPN gagal diimpor, alasannya tetap terlihat di panel VPN.
+Diperbaiki
+- Bilah akun di Ruang Kerja tidak lagi menumpuk di jendela sempit. Badge tetap satu baris dan tombol meringkas jadi ikon; arahkan kursor untuk melihat namanya.
+- Pilihan skill tidak lagi menutupi prompt cepat.

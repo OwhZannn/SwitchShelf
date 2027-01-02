@@ -969,7 +969,8 @@ function proxySourceText(source: ProxySource): string {
  * exit) vs error/mismatch (shown red — a dead proxy never silently
  * falls back to the real IP). Label is host:port, never credentials.
  */
-function proxyBadgeHtml(acc: MuseAccountRecord): string {
+/** compact: for the one-row account bar; the tooltip keeps the full text. */
+function proxyBadgeHtml(acc: MuseAccountRecord, compact = false): string {
   const eff = effectiveProxy(acc.proxyUrl, snapshot?.settings?.globalProxyUrl, snapshot?.settings?.vpnEnabled);
   if (!eff) return "";
   const label = eff.source === "vpn" ? "WireGuard" : maskedProxyLabel(eff.url);
@@ -1021,7 +1022,10 @@ function proxyBadgeHtml(acc: MuseAccountRecord): string {
     },
   };
   const b = byState[state] || byState.saved;
-  return `<span class="badge ${b.cls}" title="${esc(b.title)}">${esc(b.text)}</span>`;
+  const short = !compact ? b.text
+    : state === "active" && st?.exitIp ? `${src} · ${st.exitIp}`
+    : b.text.replace(` · ${label}`, "");
+  return `<span class="badge proxy-badge ${b.cls}" title="${esc(`${b.text}\n${b.title}`)}">${esc(short)}</span>`;
 }
 
 async function checkProxyExitFor(accountId: string): Promise<void> {
@@ -2421,21 +2425,21 @@ function renderAccountsStage(): string {
         <div class="acc-avatar ${acc.avatarUrl ? "has-photo" : ""}" style="width:22px;height:22px;border-radius:6px;font-size:10.5px;${acc.avatarUrl ? "" : `background:${grad}`}">
           ${acc.avatarUrl ? `<img src="${esc(acc.avatarUrl)}" alt="" draggable="false" />` : esc(initial)}
         </div>
-        <span class="subbar-title">${esc(acc.alias)}</span>
+        <span class="subbar-title" title="${esc(acc.alias)}"><span>${esc(acc.alias)}</span></span>
         ${serviceBadgeHtml(acc)}
-        ${proxyBadgeHtml(acc)}
+        ${proxyBadgeHtml(acc, true)}
         ${effectiveProxy(acc.proxyUrl, snapshot?.settings?.globalProxyUrl, snapshot?.settings?.vpnEnabled) ? `<button class="btn sm" id="btn-check-proxy" title="${selText("Measure the exit IP inside this account's container and compare it with the proxy's exit IP", "Ukur IP keluar di dalam kontainer akun ini dan bandingkan dengan IP keluar proxy")}">${selText("Check IP", "Cek IP")}</button>` : ""}
         <div class="spacer"></div>
         ${
           hasMultipleAccounts
-            ? `<button class="btn sm ${isQuotaTight ? "warn-soft" : ""}" id="btn-switch-best-quota" title="Automatically switch to the account with the most remaining quota">${ICO.zap} ${isQuotaTight ? "Quota almost full · Switch to a fuller account" : "Fullest account"}</button>
-               <button class="btn sm" id="btn-continue-best" title="Extract the current chat context and continue on the account with the most quota">${ICO.cornerUpRight} Continue chat</button>`
+            ? `<button class="btn sm ${isQuotaTight ? "warn-soft" : ""}" id="btn-switch-best-quota" title="Automatically switch to the account with the most remaining quota">${ICO.zap}<span class="btn-label ${isQuotaTight ? "extra" : ""}">${isQuotaTight ? "Quota almost full · Switch to a fuller account" : "Fullest account"}</span></button>
+               <button class="btn sm" id="btn-continue-best" title="Extract the current chat context and continue on the account with the most quota">${ICO.cornerUpRight}<span class="btn-label">Continue chat</span></button>`
             : ""
         }
-        ${svc.isMuse ? `<button class="btn sm" id="btn-open-spaces" title="Open Muse Spaces">${ICO.layout} Spaces</button>
-        <button class="btn sm" id="btn-handoff-space" title="${bi("跨号打开当前页面或 Shared Space（零好友关联）", "Open current page or Shared Space in another account")}">${ICO.share} ${bi("空间接力", "Space Handoff")}</button>
-        <button class="btn sm" id="btn-export-md" title="Export the current Muse chat as Markdown">${ICO.download} Export</button>
-        <button class="btn sm" id="btn-refresh-cur-quota" title="Sync current account quota">${ICO.zap} Quota</button>` : ""}
+        ${svc.isMuse ? `<button class="btn sm" id="btn-open-spaces" title="Open Muse Spaces">${ICO.layout}<span class="btn-label extra">Spaces</span></button>
+        <button class="btn sm" id="btn-handoff-space" title="${bi("跨号打开当前页面或 Shared Space（零好友关联）", "Open current page or Shared Space in another account")}">${ICO.share}<span class="btn-label extra">${bi("空间接力", "Space Handoff")}</span></button>
+        <button class="btn sm" id="btn-export-md" title="Export the current Muse chat as Markdown">${ICO.download}<span class="btn-label extra">Export</span></button>
+        <button class="btn sm" id="btn-refresh-cur-quota" title="Sync current account quota">${ICO.gauge}<span class="btn-label extra">Quota</span></button>` : ""}
         <button class="icon-op" id="btn-muse-copy-url" title="Copy current page link">${ICO.link}</button>
         <button class="icon-op" id="btn-reload-muse" title="Refresh current page">${ICO.refresh}</button>
       </div>
