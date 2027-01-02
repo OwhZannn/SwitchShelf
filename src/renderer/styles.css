@@ -844,6 +844,68 @@ html, body, #app {
   flex-shrink: 0;
 }
 
+/* One row of fixed height: the native page view starts right below it. So
+   nothing may wrap; labels give way to icons (tooltips stay) instead. */
+.stage > .subbar {
+  container-type: inline-size;
+}
+
+.subbar > * {
+  flex-shrink: 0;
+}
+
+.subbar > .spacer {
+  flex-shrink: 1;
+}
+
+.subbar > .subbar-title {
+  flex-shrink: 1000000;
+  min-width: 48px;
+}
+
+.subbar-title > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.subbar > .badge {
+  display: block;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.subbar > .proxy-badge {
+  flex-shrink: 1;
+  min-width: 56px;
+}
+
+@container (max-width: 1240px) {
+  .btn-label.extra {
+    display: none;
+  }
+}
+
+@container (max-width: 1060px) {
+  .btn-label {
+    display: none;
+  }
+}
+
+@container (max-width: 800px) {
+  .subbar > .service-badge {
+    display: none;
+  }
+
+  .subbar > .btn.sm {
+    padding: 5px 7px;
+  }
+
+  .subbar > :not(:first-child) {
+    margin-left: -3px;
+  }
+}
+
 .subbar-title {
   font-weight: 700;
   font-size: 13px;
@@ -1423,7 +1485,7 @@ html, body, #app {
   color: var(--text-muted);
 }
 
-.prompt-skill-select {
+.prompt-bar > .prompt-skill-select {
   width: 158px;
   height: 24px;
   padding: 0 8px;

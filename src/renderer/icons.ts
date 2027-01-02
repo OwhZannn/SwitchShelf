@@ -138,6 +138,10 @@ export const ICO = {
     `<path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/>`,
     14
   ),
+  gauge: svg(
+    `<path d="M4 18a9 9 0 1 1 16 0"/><path d="m12 14 4-4"/>`,
+    14
+  ),
   cornerUpRight: svg(
     `<polyline points="15 14 20 9 15 4"/><path d="M4 20v-7a4 4 0 0 1 4-4h12"/>`,
     14
